@@ -1956,12 +1956,33 @@ impl World {
         changed.len()
     }
 
+    /// Reads a chunk for a plugin's call, loading or generating it first where that is safe.
+    ///
+    /// In a world with a plugin's chunk generator only loaded chunks are read (`None` otherwise):
+    /// the generator needs the very plugin that is waiting, so the chunk would never arrive and the
+    /// plugin would hang for good.
+    async fn with_chunk_for_plugin<R>(
+        &self,
+        chunk_pos: Vector2<i32>,
+        read: impl Fn(&pumpkin_world::level::SyncChunk) -> R,
+    ) -> Option<R> {
+        if matches!(
+            *self.level.world_gen(),
+            pumpkin_world::generation::generator::WorldGenerator::Custom(_)
+        ) {
+            self.level.read_chunk_sync(&chunk_pos, read)
+        } else {
+            Some(self.level.get_or_fetch_chunk(chunk_pos, read).await)
+        }
+    }
+
     /// Pastes a box of explicit block states with its minimum corner at `origin`.
     ///
     /// `states` has `size.0 * size.1 * size.2` entries in Sponge schematic order (x fastest, then
     /// z, then y). Entries equal to `skip` (usually air) leave the world as it is. Unlike
     /// `fill_cuboid_weighted`, chunks that aren't loaded are loaded or generated first, so a paste
-    /// can cover more than any player sees. Like it, each chunk is written in one batch with no
+    /// can cover more than any player sees (in a plugin-generated world they are left alone, see
+    /// [`Self::with_chunk_for_plugin`]). Like it, each chunk is written in one batch with no
     /// block callbacks or neighbour updates, light is updated where it changes and clients get
     /// batched updates. Returns how many blocks changed state.
     pub async fn paste_states(
@@ -2013,8 +2034,7 @@ impl World {
 
                 let chunk_pos = Vector2::new(chunk_x, chunk_z);
                 let written = self
-                    .level
-                    .get_or_fetch_chunk(chunk_pos, |chunk| {
+                    .with_chunk_for_plugin(chunk_pos, |chunk| {
                         let replaced = chunk.set_blocks_batch(updates.iter().copied());
                         let written: Vec<_> = updates
                             .iter()
@@ -2030,7 +2050,8 @@ impl World {
                         }
                         written
                     })
-                    .await;
+                    .await
+                    .unwrap_or_default();
                 for (pos, old_id, new_id) in written {
                     if pumpkin_world::lighting::LightEngine::has_different_light_properties(
                         old_id.to_state(),
@@ -2052,8 +2073,9 @@ impl World {
     }
 
     /// Reads the block states of the box with its minimum corner at `origin`, in the order
-    /// `paste_states` takes (x fastest, then z, then y), loading chunks as needed. Used to save
-    /// what a paste will cover so it can be undone.
+    /// `paste_states` takes (x fastest, then z, then y), loading chunks as needed (in a
+    /// plugin-generated world, unloaded chunks read as air). Used to save what a paste will cover so
+    /// it can be undone.
     pub async fn copy_states(&self, origin: BlockPos, size: (u32, u32, u32)) -> Vec<u16> {
         let (width, height, length) = (size.0 as i32, size.1 as i32, size.2 as i32);
         let mut out = vec![0u16; size.0 as usize * size.1 as usize * size.2 as usize];
@@ -2069,8 +2091,7 @@ impl World {
                 let start_z = (min_z - (chunk_z << 4)).clamp(0, 15) as usize;
                 let end_z = (max_z - (chunk_z << 4)).clamp(0, 15) as usize;
                 let column = self
-                    .level
-                    .get_or_fetch_chunk(Vector2::new(chunk_x, chunk_z), |chunk| {
+                    .with_chunk_for_plugin(Vector2::new(chunk_x, chunk_z), |chunk| {
                         let mut read = Vec::new();
                         for dy in 0..height {
                             for z in start_z..=end_z {
@@ -2085,7 +2106,8 @@ impl World {
                         }
                         read
                     })
-                    .await;
+                    .await
+                    .unwrap_or_default();
                 for (x, dy, z, state) in column {
                     let (wx, wz) = ((chunk_x << 4) + x as i32, (chunk_z << 4) + z as i32);
                     out[((dy * length + (wz - min_z)) * width + (wx - min_x)) as usize] = state;
