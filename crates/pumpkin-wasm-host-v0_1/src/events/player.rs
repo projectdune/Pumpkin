@@ -4,11 +4,10 @@ use tokio::sync::Mutex;
 use crate::{
     events::{
         ToFromWasmEvent, cleanup_event, consume_player, consume_text_component, consume_world,
-        from_wasm_block_name, from_wasm_block_position, from_wasm_click_type,
-        from_wasm_entity_interaction_action, from_wasm_entity_type, from_wasm_game_mode,
-        from_wasm_hand, from_wasm_position, to_wasm_block_position, to_wasm_click_type,
-        to_wasm_entity_interaction_action, to_wasm_entity_type, to_wasm_game_mode, to_wasm_hand,
-        to_wasm_position,
+        from_wasm_block_name, from_wasm_block_position, from_wasm_entity_interaction_action,
+        from_wasm_entity_type, from_wasm_game_mode, from_wasm_hand, from_wasm_position,
+        to_wasm_block_position, to_wasm_click_type, to_wasm_entity_interaction_action,
+        to_wasm_entity_type, to_wasm_game_mode, to_wasm_hand, to_wasm_position,
     },
     gui::{from_wit_screen, to_wit_screen},
     pumpkin::plugin::{
@@ -197,21 +196,15 @@ impl ToFromWasmEvent for InventoryClickEvent {
         })
     }
 
-    fn from_wasm_event(event: Event, state: &mut PluginHostState) -> Self {
-        match event {
-            Event::InventoryClickEvent(data) => Self {
-                player: consume_player(state, &data.player),
-                window_type: data.window_type.map(from_wit_screen),
-                click_type: from_wasm_click_type(data.click_type),
-                slot: data.slot,
-                raw_slot: data.raw_slot,
-                clicked_item: None, // We don't change clicked_item from WASM
-                cursor: None,       // We don't change cursor from WASM
-                hotbar_button: data.hotbar_button,
-                cancelled: data.cancelled,
-            },
-            _ => panic!("unexpected event type"),
+    fn apply_wasm_event(&mut self, event: Event, state: &mut PluginHostState) {
+        cleanup_event(&event, state);
+        if let Event::InventoryClickEvent(data) = event {
+            self.cancelled = data.cancelled;
         }
+    }
+
+    fn from_wasm_event(_event: Event, _state: &mut PluginHostState) -> Self {
+        panic!("Cannot construct InventoryClickEvent from WASM")
     }
 }
 

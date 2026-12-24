@@ -23,6 +23,12 @@ fn run_task(server: &Arc<Server>, task: &ScheduledTask) {
     let plugin = task.plugin.clone();
     let handler_id = task.handler_id;
     let server_clone = server.clone();
+    let count_handles = pumpkin_core::server::tick_profile::enabled()
+        && server
+            .tick_count
+            .load(Ordering::Relaxed)
+            .unsigned_abs()
+            .is_multiple_of(100);
 
     server.spawn_task(async move {
         let plugin_instance = plugin.plugin_instance.clone();
@@ -47,6 +53,9 @@ fn run_task(server: &Arc<Server>, task: &ScheduledTask) {
                                 let _ = store.data_mut().resource_table.delete::<Arc<Server>>(
                                     wasmtime::component::Resource::new_own(server_rep),
                                 );
+                                if count_handles {
+                                    log_handles(&mut store.data_mut().resource_table);
+                                }
                             });
                             result
                         }
@@ -79,4 +88,27 @@ fn run_task(server: &Arc<Server>, task: &ScheduledTask) {
             tracing::error!(handler_id, %error, "Wasm scheduled task failed");
         }
     });
+}
+
+/// Logs how many host handles the plugin holds, by type (as size and a type hash). wasmtime allows
+/// 1,000,000 per plugin and every call fails once they are used up, so a number that only grows is
+/// a leak that will stop the plugin, days later.
+fn log_handles(table: &mut wasmtime::component::ResourceTable) {
+    let mut types: Vec<(std::any::TypeId, usize, usize)> = Vec::new();
+    let mut total = 0;
+    for (_, entry) in table.iter_mut() {
+        total += 1;
+        let id = (*entry).type_id();
+        match types.iter_mut().find(|t| t.0 == id) {
+            Some(known) => known.2 += 1,
+            None => types.push((id, std::mem::size_of_val(entry), 1)),
+        }
+    }
+    types.sort_by_key(|t| std::cmp::Reverse(t.2));
+    let types: Vec<String> = types
+        .iter()
+        .take(6)
+        .map(|(id, size, count)| format!("{count}x{size}B/{id:?}"))
+        .collect();
+    tracing::info!("HANDLES total={total} {}", types.join(" "));
 }

@@ -174,21 +174,6 @@ pub(super) const fn to_wasm_click_type(click_type: ClickType) -> pumpkin::plugin
     }
 }
 
-pub(super) const fn from_wasm_click_type(click_type: pumpkin::plugin::gui::ClickType) -> ClickType {
-    match click_type {
-        pumpkin::plugin::gui::ClickType::Left => ClickType::Left,
-        pumpkin::plugin::gui::ClickType::Right => ClickType::Right,
-        pumpkin::plugin::gui::ClickType::ShiftLeft => ClickType::ShiftLeft,
-        pumpkin::plugin::gui::ClickType::ShiftRight => ClickType::ShiftRight,
-        pumpkin::plugin::gui::ClickType::Middle => ClickType::Middle,
-        pumpkin::plugin::gui::ClickType::Drop => ClickType::Drop,
-        pumpkin::plugin::gui::ClickType::ControlDrop => ClickType::ControlDrop,
-        pumpkin::plugin::gui::ClickType::DoubleClick => ClickType::DoubleClick,
-        pumpkin::plugin::gui::ClickType::NumberKey => ClickType::NumberKey(0), // Default to 0
-        pumpkin::plugin::gui::ClickType::Unknown => ClickType::Unknown,
-    }
-}
-
 pub(super) fn consume_player(
     state: &mut PluginHostState,
     player: &Resource<pumpkin::plugin::player::Player>,
