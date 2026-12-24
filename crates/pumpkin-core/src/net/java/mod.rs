@@ -111,6 +111,12 @@ pub struct JavaClient {
     /// Unbounded like vanilla; `MAX_PENDING_BYTES` is the limit.
     outgoing_packet_queue_send: UnboundedSender<OutgoingPacket>,
     outgoing_packet_queue_recv: Option<UnboundedReceiver<OutgoingPacket>>,
+    /// Packets broadcast to this client before its login packet went out, with their sizes.
+    ///
+    /// The player is in the world's player list, and so receives its broadcasts, slightly before
+    /// `spawn_java_player` sends the login packet. A client that gets entity data without a level
+    /// disconnects with a protocol error, so they wait here. `None` once the login packet is out.
+    held_until_login: std::sync::Mutex<Option<Vec<(OutgoingPacket, usize)>>>,
     /// Tracks total buffered payload bytes in the outgoing queue.
     pub pending_bytes: Arc<AtomicUsize>,
     /// The packet encoder for outgoing packets.
@@ -162,6 +168,7 @@ impl JavaClient {
             rt_handle: tokio::runtime::Handle::current(),
             outgoing_packet_queue_send: send,
             outgoing_packet_queue_recv: Some(recv),
+            held_until_login: std::sync::Mutex::new(Some(Vec::new())),
             pending_bytes: Arc::new(AtomicUsize::new(0)),
             version: pending.version,
             network_writer: std::sync::Mutex::new(Some(pending.network_writer)),
@@ -485,7 +492,7 @@ impl JavaClient {
         let Some((packet_data, packet_len)) = self.reserve_pending_bytes(packet_data, true) else {
             return;
         };
-        self.queue_outgoing(OutgoingPacket::normal(packet_data), packet_len);
+        self.queue_after_login(OutgoingPacket::normal(packet_data), packet_len);
     }
 
     /// Like [`Self::try_enqueue_packet_data`] but does not fire `PacketSentEvent` for
@@ -494,7 +501,35 @@ impl JavaClient {
         let Some((packet_data, packet_len)) = self.reserve_pending_bytes(packet_data, false) else {
             return;
         };
-        self.queue_outgoing(OutgoingPacket::normal(packet_data), packet_len);
+        self.queue_after_login(OutgoingPacket::normal(packet_data), packet_len);
+    }
+
+    /// Queues `packet`, or holds it until [`Self::release_held_packets`] if the login packet isn't
+    /// out yet.
+    fn queue_after_login(&self, packet: OutgoingPacket, packet_len: usize) {
+        {
+            let mut held = self
+                .held_until_login
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(held) = held.as_mut() {
+                held.push((packet, packet_len));
+                return;
+            }
+        }
+        self.queue_outgoing(packet, packet_len);
+    }
+
+    /// Call right after the login packet was sent: queues what was held back, in order.
+    pub fn release_held_packets(&self) {
+        // The lock is kept while queueing, so nothing newer overtakes the held packets.
+        let mut held = self
+            .held_until_login
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (packet, packet_len) in held.take().into_iter().flatten() {
+            self.queue_outgoing(packet, packet_len);
+        }
     }
 
     /// `false` once the writer is gone. Then the connection is closed.

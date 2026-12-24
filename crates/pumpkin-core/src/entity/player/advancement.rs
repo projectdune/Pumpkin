@@ -317,6 +317,9 @@ impl PlayerAdvancement {
 
     /// Registers listeners for any incomplete criteria of the given advancement.
     pub fn register_listeners(&mut self, advancement: &'static Advancement) {
+        if !self.manager.earning_enabled {
+            return;
+        }
         if let Some(progress) = self.progress.map.get(advancement) {
             if !progress.is_done() {
                 for criterion_def in advancement.criteria_definitions {
@@ -986,6 +989,14 @@ mod tests {
             pa.progress.is_empty(),
             "The advancement shouldn't have been loaded"
         );
+    }
+
+    #[test]
+    fn no_listeners_when_earning_is_off() {
+        let temp_dir = tempdir().unwrap();
+        let manager = Arc::new(AdvancementManager::new(temp_dir.path(), true).with_earning(false));
+        let pa = PlayerAdvancement::new(manager, Uuid::new_v4());
+        assert!(pa.active_listeners.is_empty());
     }
 
     #[test]

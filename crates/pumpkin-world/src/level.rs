@@ -382,9 +382,36 @@ impl Level {
         }
     }
 
+    /// Stops the level for good without saving it, for a world that is being deleted.
+    pub async fn discard(&self) {
+        self.save_enabled.store(false, Ordering::Relaxed);
+        self.stop_threads_and_tasks().await;
+        self.loaded_entity_chunks.clear();
+    }
+
     pub async fn shutdown(&self) {
         let world_id = self.level_folder.root_folder.display();
         info!("Saving level ({})...", world_id);
+        self.stop_threads_and_tasks().await;
+
+        // save all chunks currently in memory
+        let chunks_to_write = self
+            .loaded_entity_chunks
+            .iter()
+            .map(|chunk| (*chunk.key(), chunk.value().clone()))
+            .collect::<Vec<_>>();
+        self.loaded_entity_chunks.clear();
+
+        self.write_entity_chunks(chunks_to_write).await;
+
+        info!("Flushing chunk data to disk for {}...", world_id);
+        self.chunk_saver.flush_all().await;
+        info!("Flushing entity data to disk for {}...", world_id);
+        self.entity_saver.flush_all().await;
+    }
+
+    async fn stop_threads_and_tasks(&self) {
+        let world_id = self.level_folder.root_folder.display();
         self.cancel_token.cancel();
         self.shut_down_chunk_system.store(true, Ordering::Relaxed);
         self.level_channel.notify();
@@ -434,21 +461,6 @@ impl Level {
 
         self.tasks.wait().await;
         self.chunk_system_tasks.wait().await;
-
-        // save all chunks currently in memory
-        let chunks_to_write = self
-            .loaded_entity_chunks
-            .iter()
-            .map(|chunk| (*chunk.key(), chunk.value().clone()))
-            .collect::<Vec<_>>();
-        self.loaded_entity_chunks.clear();
-
-        self.write_entity_chunks(chunks_to_write).await;
-
-        info!("Flushing chunk data to disk for {}...", world_id);
-        self.chunk_saver.flush_all().await;
-        info!("Flushing entity data to disk for {}...", world_id);
-        self.entity_saver.flush_all().await;
     }
 
     /// Writes region files whose saved chunks have waited long enough.

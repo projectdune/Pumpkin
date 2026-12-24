@@ -258,10 +258,13 @@ impl Server {
             Duration::from_secs(advanced_config.player_data.save_player_cron_interval),
             advanced_config.player_data.save_player_data,
         );
-        let advancement_manager = Arc::new(AdvancementManager::new(
-            players_dir.clone(),
-            advanced_config.advancement.save_advancements,
-        ));
+        let advancement_manager = Arc::new(
+            AdvancementManager::new(
+                players_dir.clone(),
+                advanced_config.advancement.save_advancements,
+            )
+            .with_earning(advanced_config.advancement.enabled),
+        );
         let white_list = AtomicBool::new(basic_config.white_list);
 
         let tick_rate_manager = Arc::new(ServerTickRateManager::new(basic_config.tps));
@@ -537,9 +540,16 @@ impl Server {
         world
     }
 
-    /// Unloads a world created with [`create_world`](Self::create_world) (if loaded) and deletes its
-    /// folder. `name` must be a single path component, and the primary world can't be deleted.
+    /// Takes a world created with [`create_world`](Self::create_world) offline (if loaded) and
+    /// deletes its folder. `name` must be a single path component, and the primary world can't be
+    /// deleted.
+    ///
+    /// The world is gone from the server when this returns, and its name can be used again; its
+    /// chunk threads stop in the background. Waiting for them here would freeze the server: they
+    /// can be generating chunks through the very plugin that is waiting for the delete.
     pub async fn delete_world(&self, name: &str) -> Result<(), String> {
+        static DELETED: AtomicU32 = AtomicU32::new(0);
+
         if !is_plain_world_name(name) {
             return Err(format!("Invalid world name '{name}'"));
         }
@@ -548,48 +558,102 @@ impl Server {
             .load()
             .iter()
             .any(|w| w.get_world_name() == name);
-        if loaded {
-            self.unload_world(name).await?;
-        }
-        let path = self.basic_config.get_world_path().join(name);
-        match tokio::fs::remove_dir_all(&path).await {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("Failed to delete world '{name}': {e}")),
-        }
+        let world = if loaded {
+            let world = self.find_unloadable_world(name)?;
+            world.level.save_enabled.store(false, Ordering::Relaxed);
+            self.remove_world(&world);
+            Some(world)
+        } else {
+            None
+        };
+
+        // Moved aside first, so nothing left of this world can touch a new one of the same name.
+        let folder = self.basic_config.get_world_path().join(name);
+        let trash = folder.with_file_name(format!(
+            "{name}.deleted-{}",
+            DELETED.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = tokio::fs::remove_dir_all(&trash).await;
+        let moved = match tokio::fs::rename(&folder, &trash).await {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) if world.is_none() => {
+                return tokio::fs::remove_dir_all(&folder)
+                    .await
+                    .map_err(|e| format!("Failed to delete world '{name}': {e}"));
+            }
+            // Some filesystems can't move a folder with open files: it goes once they are closed.
+            Err(e) => {
+                debug!("Could not move {} aside: {e}", folder.display());
+                false
+            }
+        };
+
+        let name = name.to_string();
+        self.spawn_task(async move {
+            let mut name_reused = false;
+            if let Some(world) = world {
+                world.level.discard().await;
+                world.unload().await;
+                // The portal hook points back at the world; without this neither is ever freed.
+                world.level.world_portal.store(Arc::new(None));
+                name_reused = world.server.upgrade().is_some_and(|server| {
+                    let worlds = server.worlds.load();
+                    worlds.iter().any(|w| w.get_world_name() == name)
+                });
+            }
+            let left = if moved { trash } else { folder };
+            if (moved || !name_reused)
+                && let Err(e) = tokio::fs::remove_dir_all(&left).await
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                warn!("Failed to delete {}: {e}", left.display());
+            }
+        });
+        Ok(())
     }
 
     pub async fn unload_world(&self, name: &str) -> Result<(), String> {
+        let world_to_unload = self.find_unloadable_world(name)?;
+
+        world_to_unload.shutdown().await;
+        world_to_unload.unload().await;
+
+        self.remove_world(&world_to_unload);
+
+        Ok(())
+    }
+
+    /// The world called `name`, if it is not the primary world and nobody is in it.
+    fn find_unloadable_world(&self, name: &str) -> Result<Arc<World>, String> {
         let worlds = self.worlds.load();
-        let world_to_unload = worlds
+        let world = worlds
             .iter()
             .find(|w| w.get_world_name() == name || w.dimension.minecraft_name == name)
             .cloned()
             .ok_or_else(|| format!("World '{name}' not found"))?;
 
         if let Some(first_world) = worlds.first()
-            && Arc::ptr_eq(first_world, &world_to_unload)
+            && Arc::ptr_eq(first_world, &world)
         {
             return Err("Cannot unload the primary/default world".to_string());
         }
 
-        let player_count = world_to_unload.players.load().len();
+        let player_count = world.players.load().len();
         if player_count > 0 {
             return Err(format!(
                 "Cannot unload world '{name}': {player_count} players are still in this world"
             ));
         }
+        Ok(world)
+    }
 
-        world_to_unload.shutdown().await;
-        world_to_unload.unload().await;
-
+    fn remove_world(&self, world: &Arc<World>) {
         self.worlds.rcu(|w_list| {
             let mut new_list = (**w_list).clone();
-            new_list.retain(|w| !Arc::ptr_eq(w, &world_to_unload));
+            new_list.retain(|w| !Arc::ptr_eq(w, world));
             new_list
         });
-
-        Ok(())
     }
 
     pub fn save_world_info(&self) -> Result<(), WorldInfoError> {

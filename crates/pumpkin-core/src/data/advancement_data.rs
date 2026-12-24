@@ -13,6 +13,8 @@ use uuid::Uuid;
 pub struct AdvancementManager {
     pub advancement_path: PathBuf,
     pub save_enabled: bool,
+    /// Whether playing earns advancements; when off, players get no criterion listeners.
+    pub earning_enabled: bool,
 }
 
 impl AdvancementManager {
@@ -30,7 +32,15 @@ impl AdvancementManager {
         Self {
             advancement_path: path,
             save_enabled,
+            earning_enabled: true,
         }
+    }
+
+    /// Sets whether playing earns advancements.
+    #[must_use]
+    pub const fn with_earning(mut self, enabled: bool) -> Self {
+        self.earning_enabled = enabled;
+        self
     }
 
     /// Retrieves the list of all available advancements in the game.

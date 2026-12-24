@@ -3604,6 +3604,7 @@ impl World {
                 true,
             ))
             .await;
+        client.release_held_packets();
 
         self.pair_new_player_with_tracked_entities(player);
 
