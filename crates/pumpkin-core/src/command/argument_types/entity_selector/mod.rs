@@ -92,7 +92,17 @@ impl EntitySelector {
     }
 
     /// Tries to find any entities represented by this selector. If none are found, an empty `Vec` will still be returned.
+    /// Players hidden from the source aren't found.
     pub fn find_entities(
+        &self,
+        source: &CommandSource,
+    ) -> Result<Vec<Arc<dyn EntityBase>>, CommandSyntaxError> {
+        let mut found = self.find_entities_with_hidden(source)?;
+        found.retain(|entity| entity.get_player().is_none_or(|p| source.sees(p)));
+        Ok(found)
+    }
+
+    fn find_entities_with_hidden(
         &self,
         source: &CommandSource,
     ) -> Result<Vec<Arc<dyn EntityBase>>, CommandSyntaxError> {
@@ -168,8 +178,18 @@ impl EntitySelector {
         }
     }
 
-    /// Tries to find any players represented by this selector.
+    /// Tries to find any players represented by this selector. Players hidden from the source aren't
+    /// found.
     pub fn find_players(
+        &self,
+        source: &CommandSource,
+    ) -> Result<Vec<Arc<Player>>, CommandSyntaxError> {
+        let mut found = self.find_players_with_hidden(source)?;
+        found.retain(|player| source.sees(player));
+        Ok(found)
+    }
+
+    fn find_players_with_hidden(
         &self,
         source: &CommandSource,
     ) -> Result<Vec<Arc<Player>>, CommandSyntaxError> {

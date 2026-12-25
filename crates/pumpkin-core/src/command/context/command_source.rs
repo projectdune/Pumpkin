@@ -349,6 +349,14 @@ impl CommandSource {
         self.output.as_player()
     }
 
+    /// Whether whoever ran this may know of `player`: false when they are hidden from them
+    /// (`Player::hide_player`). The console sees everyone.
+    #[must_use]
+    pub fn sees(&self, player: &Player) -> bool {
+        self.as_player()
+            .is_none_or(|viewer| viewer.can_see(&player.gameprofile.id))
+    }
+
     /// Gets the player as a result:
     ///
     /// - If this source actually contains a player, it returns that wrapped in an [`Ok`].

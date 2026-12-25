@@ -28,7 +28,8 @@ struct ListCommandExecutor(ListMode);
 
 impl CommandExecutor for ListCommandExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
-        let players: Vec<Arc<Player>> = context.server().get_all_players();
+        let mut players: Vec<Arc<Player>> = context.server().get_all_players();
+        players.retain(|p| context.source.sees(p));
         let players_len = players.len();
 
         let list = match self.0 {
