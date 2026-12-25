@@ -1066,6 +1066,8 @@ pub struct Entity {
     pub removal_reason: AtomicCell<Option<RemovalReason>>,
     // The passengers that entity has
     pub passengers: std::sync::Mutex<Vec<Arc<dyn EntityBase>>>,
+    /// The entity ID of the name tag viewers see riding this player (`player::name_tag`), 0 for none.
+    pub name_tag: AtomicI32,
     /// The vehicle that entity is in
     pub vehicle: std::sync::Mutex<Option<Arc<dyn EntityBase>>>,
     /// The entity this entity is attached/leashed to (if any)
@@ -1318,6 +1320,7 @@ impl Entity {
             was_in_powder_snow: AtomicBool::new(false),
             removal_reason: AtomicCell::new(None),
             passengers: std::sync::Mutex::new(Vec::new()),
+            name_tag: AtomicI32::new(0),
             vehicle: std::sync::Mutex::new(None),
             leashed_to: std::sync::Mutex::new(None),
 
@@ -3925,10 +3928,7 @@ impl Entity {
 
         passengers.push(passenger);
 
-        let passenger_ids: Vec<VarInt> = passengers
-            .iter()
-            .map(|p| VarInt(p.get_entity().entity_id))
-            .collect();
+        let passenger_ids: Vec<VarInt> = self.passenger_ids(&passengers);
 
         let world = self.world.load();
         let chunk_pos = self.chunk_pos.load();
@@ -3936,6 +3936,17 @@ impl Entity {
             chunk_pos,
             &CSetPassengers::new(VarInt(self.entity_id), &passenger_ids),
         );
+    }
+
+    /// What clients are told rides this entity: `passengers`, and a player's name tag.
+    #[must_use]
+    pub fn passenger_ids(&self, passengers: &[Arc<dyn EntityBase>]) -> Vec<VarInt> {
+        let name_tag = self.name_tag.load(Relaxed);
+        passengers
+            .iter()
+            .map(|passenger| VarInt(passenger.get_entity().entity_id))
+            .chain((name_tag != 0).then_some(VarInt(name_tag)))
+            .collect()
     }
 
     pub(crate) fn remove_passenger_on_disconnect(&self, passenger_id: i32) {
@@ -3955,10 +3966,7 @@ impl Entity {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
 
-        let passenger_ids: Vec<VarInt> = passengers
-            .iter()
-            .map(|passenger| VarInt(passenger.get_entity().entity_id))
-            .collect();
+        let passenger_ids: Vec<VarInt> = self.passenger_ids(&passengers);
         drop(passengers);
 
         self.world.load().broadcast_to_chunk(
@@ -4021,10 +4029,7 @@ impl Entity {
                     passenger
                 });
 
-            let passenger_ids: Vec<VarInt> = passengers
-                .iter()
-                .map(|p| VarInt(p.get_entity().entity_id))
-                .collect();
+            let passenger_ids: Vec<VarInt> = self.passenger_ids(&passengers);
             (removed_passenger, passenger_ids)
         };
 

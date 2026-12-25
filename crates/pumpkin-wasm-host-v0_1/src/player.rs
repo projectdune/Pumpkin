@@ -1453,6 +1453,28 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
         Ok(())
     }
 
+    fn get_name_tag(
+        &mut self,
+        player: Resource<Player>,
+    ) -> wasmtime::Result<Option<Resource<pumpkin::plugin::text::TextComponent>>> {
+        let tag = self.get(&player)?.name_tag.get();
+        tag.map(|tag| {
+            self.add(tag)
+                .map_err(|_| wasmtime::Error::msg("failed to add text-component resource"))
+        })
+        .transpose()
+    }
+
+    fn set_name_tag(
+        &mut self,
+        player: Resource<Player>,
+        tag: Option<Resource<pumpkin::plugin::text::TextComponent>>,
+    ) -> wasmtime::Result<()> {
+        let tag = tag.map(|tag| self.take(tag)).transpose()?;
+        self.get(&player)?.name_tag.set(tag);
+        Ok(())
+    }
+
     fn set_tab_list_name(
         &mut self,
         player: Resource<Player>,

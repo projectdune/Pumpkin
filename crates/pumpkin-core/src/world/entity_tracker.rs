@@ -577,13 +577,18 @@ impl TrackedEntity {
             }
         }
 
-        if let Ok(passengers) = self.entity.get_entity().passengers.try_lock()
-            && !passengers.is_empty()
+        if let Some(target_player) = self.entity.get_player()
+            && let ClientPlatform::Java(client) = player.client.as_ref()
         {
-            let passenger_ids: Vec<VarInt> = passengers
-                .iter()
-                .map(|p| VarInt(p.get_entity().entity_id))
-                .collect();
+            target_player
+                .name_tag
+                .pair(self.entity.get_entity(), client);
+        }
+
+        if let Ok(passengers) = self.entity.get_entity().passengers.try_lock()
+            && let passenger_ids = self.entity.get_entity().passenger_ids(&passengers)
+            && !passenger_ids.is_empty()
+        {
             let packet = CSetPassengers::new(VarInt(self.entity_id), &passenger_ids);
             if let ClientPlatform::Java(client) = player.client.as_ref()
                 && let Ok(data) = client.serialize_packet(&packet)
@@ -596,10 +601,7 @@ impl TrackedEntity {
             && let Some(vehicle) = vehicle_guard.as_ref()
             && let Ok(vehicle_passengers) = vehicle.get_entity().passengers.try_lock()
         {
-            let passenger_ids: Vec<VarInt> = vehicle_passengers
-                .iter()
-                .map(|p| VarInt(p.get_entity().entity_id))
-                .collect();
+            let passenger_ids = vehicle.get_entity().passenger_ids(&vehicle_passengers);
             let packet =
                 CSetPassengers::new(VarInt(vehicle.get_entity().entity_id), &passenger_ids);
             if let ClientPlatform::Java(client) = player.client.as_ref()
@@ -610,8 +612,17 @@ impl TrackedEntity {
         }
     }
 
+    /// This entity and, for a player, the name tag riding them.
+    fn client_entity_ids(&self) -> Vec<VarInt> {
+        let name_tag = self.entity.get_entity().name_tag.load(Relaxed);
+        std::iter::once(self.entity_id)
+            .chain((name_tag != 0).then_some(name_tag))
+            .map(VarInt)
+            .collect()
+    }
+
     pub fn remove_pairing(&self, player: &Player) {
-        let entity_ids = [self.entity_id.into()];
+        let entity_ids = self.client_entity_ids();
         match player.client.as_ref() {
             ClientPlatform::Java(client) => {
                 let packet = CRemoveEntities::new(&entity_ids);
@@ -632,7 +643,7 @@ impl TrackedEntity {
         if !self.has_viewers() {
             return;
         }
-        let entity_ids = [self.entity_id.into()];
+        let entity_ids = self.client_entity_ids();
         let je_packet = CRemoveEntities::new(&entity_ids);
         let be_packet = CRemoveActor::new(VarLong(i64::from(self.entity_id)));
 
@@ -1018,6 +1029,9 @@ impl EntityTracker {
                 tracked.send_changes(world);
             } else if tracked.entity.get_entity().synched_data.is_dirty() {
                 tracked.entity.get_entity().send_dirty_entity_data();
+            }
+            if let Some(player) = tracked.entity.get_player() {
+                player.name_tag.sync(player, tracked, world);
             }
         }
     }

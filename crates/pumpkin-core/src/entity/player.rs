@@ -1,4 +1,5 @@
 pub mod advancement;
+pub mod name_tag;
 pub mod statistics;
 
 use core::f32;
@@ -526,6 +527,8 @@ pub struct Player {
     pub tab_list_footer: Mutex<TextComponent>,
     pub display_name: std::sync::Mutex<Option<TextComponent>>,
     pub tab_list_name: Mutex<Option<TextComponent>>,
+    /// Drawn above the player's head in place of their name, when set.
+    pub name_tag: name_tag::NameTag,
     pub tab_list_order: AtomicI32,
     pub tab_list_latency: AtomicI32,
     pub tab_list_listed: AtomicBool,
@@ -821,6 +824,7 @@ impl Player {
             tab_list_footer: Mutex::new(TextComponent::text("")),
             display_name: std::sync::Mutex::new(None),
             tab_list_name: Mutex::new(None),
+            name_tag: name_tag::NameTag::new(),
             tab_list_order: AtomicI32::new(0),
             tab_list_latency: AtomicI32::new(0),
             tab_list_listed: AtomicBool::new(true),

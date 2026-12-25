@@ -890,6 +890,11 @@ interface player {
         update-tab-entry-name: func (id: uuid, display-name: option<text-component>);
         /// Removes an entry added with `add-tab-entry`.
         remove-tab-entry: func (id: uuid);
+        /// Gets the text shown above the player's head in place of their name.
+        get-name-tag: func () -> option<text-component>;
+        /// Sets the text shown above the player's head in place of their name, in any colour.
+        /// `none` brings back the name. Other players see it with the next tick.
+        set-name-tag: func (tag: option<text-component>);
 
         // Messaging, Chat & Commands
 
