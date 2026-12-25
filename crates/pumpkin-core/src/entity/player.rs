@@ -991,13 +991,16 @@ impl Player {
         *guard = display_name;
         // Update the tab list for everyone
         let world = self.world();
-        world.broadcast_packet_all(&CPlayerInfoUpdate::new(
-            PlayerInfoFlags::UPDATE_DISPLAY_NAME.bits(),
-            &[pumpkin_protocol::java::client::play::Player {
-                uuid: self.gameprofile.id,
-                actions: &[PlayerAction::UpdateDisplayName(guard.as_ref())],
-            }],
-        ));
+        world.broadcast_player_info(
+            self.gameprofile.id,
+            &CPlayerInfoUpdate::new(
+                PlayerInfoFlags::UPDATE_DISPLAY_NAME.bits(),
+                &[pumpkin_protocol::java::client::play::Player {
+                    uuid: self.gameprofile.id,
+                    actions: &[PlayerAction::UpdateDisplayName(guard.as_ref())],
+                }],
+            ),
+        );
     }
 
     pub fn get_tab_list_name(&self) -> Option<TextComponent> {
@@ -1014,13 +1017,16 @@ impl Player {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = name;
         let world = self.world();
-        world.broadcast_packet_all(&CPlayerInfoUpdate::new(
-            PlayerInfoFlags::UPDATE_DISPLAY_NAME.bits(),
-            &[pumpkin_protocol::java::client::play::Player {
-                uuid: self.gameprofile.id,
-                actions: &[PlayerAction::UpdateDisplayName(guard.as_ref())],
-            }],
-        ));
+        world.broadcast_player_info(
+            self.gameprofile.id,
+            &CPlayerInfoUpdate::new(
+                PlayerInfoFlags::UPDATE_DISPLAY_NAME.bits(),
+                &[pumpkin_protocol::java::client::play::Player {
+                    uuid: self.gameprofile.id,
+                    actions: &[PlayerAction::UpdateDisplayName(guard.as_ref())],
+                }],
+            ),
+        );
     }
 
     /// Lists a player this one can't otherwise see in their tab list: someone in another world or
@@ -1083,37 +1089,46 @@ impl Player {
     pub fn set_tab_list_order(&self, order: i32) {
         self.tab_list_order.store(order, Ordering::Relaxed);
         let world = self.world();
-        world.broadcast_packet_all(&CPlayerInfoUpdate::new(
-            PlayerInfoFlags::UPDATE_LIST_PRIORITY.bits(),
-            &[pumpkin_protocol::java::client::play::Player {
-                uuid: self.gameprofile.id,
-                actions: &[PlayerAction::UpdateListOrder(VarInt(order))],
-            }],
-        ));
+        world.broadcast_player_info(
+            self.gameprofile.id,
+            &CPlayerInfoUpdate::new(
+                PlayerInfoFlags::UPDATE_LIST_PRIORITY.bits(),
+                &[pumpkin_protocol::java::client::play::Player {
+                    uuid: self.gameprofile.id,
+                    actions: &[PlayerAction::UpdateListOrder(VarInt(order))],
+                }],
+            ),
+        );
     }
 
     pub fn set_tab_list_latency(&self, latency: i32) {
         self.tab_list_latency.store(latency, Ordering::Relaxed);
         let world = self.world();
-        world.broadcast_packet_all(&CPlayerInfoUpdate::new(
-            PlayerInfoFlags::UPDATE_LATENCY.bits(),
-            &[pumpkin_protocol::java::client::play::Player {
-                uuid: self.gameprofile.id,
-                actions: &[PlayerAction::UpdateLatency(VarInt(latency))],
-            }],
-        ));
+        world.broadcast_player_info(
+            self.gameprofile.id,
+            &CPlayerInfoUpdate::new(
+                PlayerInfoFlags::UPDATE_LATENCY.bits(),
+                &[pumpkin_protocol::java::client::play::Player {
+                    uuid: self.gameprofile.id,
+                    actions: &[PlayerAction::UpdateLatency(VarInt(latency))],
+                }],
+            ),
+        );
     }
 
     pub fn set_tab_list_listed(&self, listed: bool) {
         self.tab_list_listed.store(listed, Ordering::Relaxed);
         let world = self.world();
-        world.broadcast_packet_all(&CPlayerInfoUpdate::new(
-            PlayerInfoFlags::UPDATE_LISTED.bits(),
-            &[pumpkin_protocol::java::client::play::Player {
-                uuid: self.gameprofile.id,
-                actions: &[PlayerAction::UpdateListed(listed)],
-            }],
-        ));
+        world.broadcast_player_info(
+            self.gameprofile.id,
+            &CPlayerInfoUpdate::new(
+                PlayerInfoFlags::UPDATE_LISTED.bits(),
+                &[pumpkin_protocol::java::client::play::Player {
+                    uuid: self.gameprofile.id,
+                    actions: &[PlayerAction::UpdateListed(listed)],
+                }],
+            ),
+        );
     }
 
     /// Spawns a task associated with this player-client. All tasks spawned with this method are awaited
@@ -1164,6 +1179,17 @@ impl Player {
                 player_color: [0; 4],
             }],
         }
+    }
+
+    /// Takes the entry of [`Self::bedrock_player_list`] out again.
+    #[must_use]
+    pub fn bedrock_player_list_removal(&self) -> CPlayerList {
+        let mut list = self.bedrock_player_list();
+        list.action = CPlayerList::ACTION_REMOVE;
+        for entry in &mut list.entries {
+            entry.skin = pumpkin_protocol::bedrock::client::Skin::steve();
+        }
+        list
     }
 
     /// Bedrock remote-player spawn -> the `PlayerList` entry must precede `AddPlayer`.
@@ -4002,18 +4028,50 @@ impl Player {
         self.respawn_location.load()
     }
 
+    /// Takes another player out of this one's world and tab list, now and whenever they come back.
     pub fn hide_player(&self, other_id: uuid::Uuid) {
-        self.hidden_players
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(other_id);
+        let hidden = other_id != self.gameprofile.id
+            && self
+                .hidden_players
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(other_id);
+        if hidden {
+            self.world().hide_player_from(self, other_id);
+        }
     }
 
     pub fn show_player(&self, other_id: uuid::Uuid) {
-        self.hidden_players
+        let shown = self
+            .hidden_players
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&other_id);
+        if shown {
+            self.world().show_player_to(self, other_id);
+        }
+    }
+
+    /// Hides exactly these players, online or not, and shows everyone else.
+    pub fn set_hidden_players(&self, mut ids: std::collections::HashSet<uuid::Uuid>) {
+        ids.remove(&self.gameprofile.id);
+        let before = {
+            let mut hidden = self
+                .hidden_players
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *hidden == ids {
+                return;
+            }
+            std::mem::replace(&mut *hidden, ids.clone())
+        };
+        let world = self.world();
+        for id in ids.difference(&before) {
+            world.hide_player_from(self, *id);
+        }
+        for id in before.difference(&ids) {
+            world.show_player_to(self, *id);
+        }
     }
 
     pub fn can_see(&self, other_id: &uuid::Uuid) -> bool {
@@ -5141,13 +5199,16 @@ impl Player {
             .entity
             .world
             .load()
-            .broadcast_packet_all(&CPlayerInfoUpdate::new(
-                PlayerInfoFlags::UPDATE_GAME_MODE.bits(),
-                &[pumpkin_protocol::java::client::play::Player {
-                    uuid: self.gameprofile.id,
-                    actions: &[PlayerAction::UpdateGameMode((gamemode as i32).into())],
-                }],
-            ));
+            .broadcast_player_info(
+                self.gameprofile.id,
+                &CPlayerInfoUpdate::new(
+                    PlayerInfoFlags::UPDATE_GAME_MODE.bits(),
+                    &[pumpkin_protocol::java::client::play::Player {
+                        uuid: self.gameprofile.id,
+                        actions: &[PlayerAction::UpdateGameMode((gamemode as i32).into())],
+                    }],
+                ),
+            );
 
         self.client.try_enqueue_packet_editioned(
             &CGameEvent::new(GameEvent::ChangeGameMode, gamemode as i32 as f32),

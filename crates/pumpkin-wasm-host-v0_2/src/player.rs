@@ -2181,6 +2181,19 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
         Ok(())
     }
 
+    fn set_hidden_players(
+        &mut self,
+        player: Resource<Player>,
+        ids: Vec<pumpkin::plugin::uuid::Uuid>,
+    ) -> wasmtime::Result<()> {
+        let ids = ids
+            .iter()
+            .map(|id| uuid::Uuid::from_u64_pair(id.high, id.low))
+            .collect();
+        self.get(&player)?.set_hidden_players(ids);
+        Ok(())
+    }
+
     fn can_see(
         &mut self,
         player: Resource<Player>,

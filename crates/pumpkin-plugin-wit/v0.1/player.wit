@@ -1213,6 +1213,9 @@ interface player {
         hide-player: func(other: player);
         /// Shows a previously hidden player to this player.
         show-player: func(other: player);
+        /// Hides exactly these players from this one, online or not, and shows everyone else. Already
+        /// works in the login event, before anyone is announced.
+        set-hidden-players: func(ids: list<uuid>);
         /// Checks if this player can see another specified player.
         can-see: func(other: player) -> bool;
         /// Checks if this player can see another specified player.

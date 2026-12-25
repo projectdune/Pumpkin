@@ -112,7 +112,7 @@ use pumpkin_protocol::{
                 CreativeItemEntryPayload,
             },
             level_sound_event::CLevelSoundEvent,
-            player_list::{CPlayerList, PlayerListEntry, Skin},
+            player_list::{CPlayerList, PlayerListEntry},
             remove_actor::CRemoveActor,
             start_game::{Experiments, GamePublishSetting, LevelSettings},
             update_attributes::{AttributeData, CUpdateAttributes},
@@ -3460,8 +3460,10 @@ impl World {
         };
 
         let gamemode = player.gamemode.load();
+        let mut not_shown = self.players_blind_to(gameprofile.id);
+        not_shown.push(gameprofile.id);
         self.broadcast_packet_except_editioned(
-            &[gameprofile.id],
+            &not_shown,
             &CPlayerInfoUpdate::new(
                 (PlayerInfoFlags::ADD_PLAYER
                     | PlayerInfoFlags::UPDATE_GAME_MODE
@@ -3490,7 +3492,7 @@ impl World {
 
         // Bedrock gets `AddPlayer` from the tracker.
         self.broadcast_packet_except(
-            &[gameprofile.id],
+            &not_shown,
             &CSpawnEntity::new(
                 (runtime_id as i32).into(),
                 gameprofile.id,
@@ -3513,7 +3515,7 @@ impl World {
         let skin_parts = player.config.load().skin_parts;
 
         self.broadcast_skin_parts(
-            &[gameprofile.id],
+            &not_shown,
             runtime_id as i32,
             skin_parts,
             &actor_data,
@@ -3522,10 +3524,9 @@ impl World {
         // 2. Spawn existing players for our new Bedrock client
         let players = self.players.load();
 
-        for existing_player in players
-            .iter()
-            .filter(|p| p.gameprofile.id != gameprofile.id)
-        {
+        for existing_player in players.iter().filter(|p| {
+            p.gameprofile.id != gameprofile.id && player.can_see(&p.gameprofile.id)
+        }) {
             client
                 .send_packet(&existing_player.bedrock_player_list())
                 .await;
@@ -3751,7 +3752,12 @@ impl World {
         }];
         let player_info_update = CPlayerInfoUpdate::new(Self::TAB_LIST_ADD_FLAGS, &java_player);
 
-        self.broadcast_editioned(&player_info_update, &bedrock_player_list);
+        let mut not_shown = self.players_blind_to(gameprofile.id);
+        self.broadcast_packet_except_editioned(
+            &not_shown,
+            &player_info_update,
+            &bedrock_player_list,
+        );
 
         // If the player has a custom tab_list_name, send an update for it
         if let Some(tab_list_name) = player.get_tab_list_name() {
@@ -3760,10 +3766,13 @@ impl World {
                 uuid: gameprofile.id,
                 actions: &actions,
             }];
-            self.broadcast_packet_all(&CPlayerInfoUpdate::new(
-                PlayerInfoFlags::UPDATE_DISPLAY_NAME.bits(),
-                &java_player,
-            ));
+            self.broadcast_packet_except(
+                &not_shown,
+                &CPlayerInfoUpdate::new(
+                    PlayerInfoFlags::UPDATE_DISPLAY_NAME.bits(),
+                    &java_player,
+                ),
+            );
         }
 
         // Here, we send all the infos of players who already joined.
@@ -3771,10 +3780,9 @@ impl World {
         {
             let players = self.players.load();
             let mut data_to_process = Vec::new();
-            for p in players
-                .iter()
-                .filter(|p| p.gameprofile.id != player.gameprofile.id)
-            {
+            for p in players.iter().filter(|p| {
+                p.gameprofile.id != player.gameprofile.id && player.can_see(&p.gameprofile.id)
+            }) {
                 let props_guard = p.gameprofile.properties.load();
                 data_to_process.push((props_guard, p));
             }
@@ -3884,13 +3892,14 @@ impl World {
             velocity,
         );
 
-        self.broadcast_packet_except(&[player.gameprofile.id], &spawn_entity);
+        not_shown.push(gameprofile.id);
+        self.broadcast_packet_except(&not_shown, &spawn_entity);
 
         // Broadcast metadata to Java players so they can correctly interact with the new player
         let skin_parts = player.config.load().skin_parts;
 
         self.broadcast_skin_parts(
-            &[gameprofile.id],
+            &not_shown,
             entity_id,
             skin_parts,
             &CSetActorData {
@@ -3910,7 +3919,7 @@ impl World {
             .players
             .load()
             .iter()
-            .filter(|c| c.gameprofile.id != id)
+            .filter(|c| c.gameprofile.id != id && player.can_see(&c.gameprofile.id))
         {
             Self::with_player_list_entry(existing_player, |java, bedrock| {
                 player.client.try_enqueue_packet_editioned(java, bedrock);
@@ -5099,6 +5108,66 @@ impl World {
         Ok(())
     }
 
+    /// The players here this one is hidden from (`Player::hide_player`).
+    #[must_use]
+    pub fn players_blind_to(&self, id: Uuid) -> Vec<Uuid> {
+        self.players
+            .load()
+            .iter()
+            .filter(|p| !p.can_see(&id))
+            .map(|p| p.gameprofile.id)
+            .collect()
+    }
+
+    /// Sends a change of a player's tab list entry to everyone here who may see them.
+    pub fn broadcast_player_info(&self, id: Uuid, packet: &CPlayerInfoUpdate<'_>) {
+        self.broadcast_packet_except(&self.players_blind_to(id), packet);
+    }
+
+    /// Takes a player here out of `viewer`'s world and tab list. A viewer still logging in, or in
+    /// another world, was sent nothing yet.
+    pub(crate) fn hide_player_from(&self, viewer: &Player, id: Uuid) {
+        if self.get_player_by_uuid(viewer.gameprofile.id).is_none() {
+            return;
+        }
+        let Some(target) = self.get_player_by_uuid(id) else {
+            return;
+        };
+        if let Some(tracked) = self.entity_tracker.get_tracked_entity(target.entity_id()) {
+            tracked.remove_player(viewer);
+        }
+        viewer.client.try_enqueue_packet_editioned(
+            &CRemovePlayerInfo::new(&[id]),
+            &target.bedrock_player_list_removal(),
+        );
+    }
+
+    /// Brings back a player here that was hidden from `viewer`: tab list first, Java drops spawns
+    /// without it.
+    pub(crate) fn show_player_to(&self, viewer: &Player, id: Uuid) {
+        let (Some(viewer), Some(target)) = (
+            self.get_player_by_uuid(viewer.gameprofile.id),
+            self.get_player_by_uuid(id),
+        ) else {
+            return;
+        };
+        Self::with_player_list_entry(&target, |java, bedrock| {
+            viewer.client.try_enqueue_packet_editioned(java, bedrock);
+        });
+        if let Some(name) = target.get_tab_list_name() {
+            viewer.try_send_client_packet(&CPlayerInfoUpdate::new(
+                PlayerInfoFlags::UPDATE_DISPLAY_NAME.bits(),
+                &[pumpkin_protocol::java::client::play::Player {
+                    uuid: id,
+                    actions: &[PlayerAction::UpdateDisplayName(Some(&name))],
+                }],
+            ));
+        }
+        if let Some(tracked) = self.entity_tracker.get_tracked_entity(target.entity_id()) {
+            tracked.update_player(&viewer, self);
+        }
+    }
+
     /// Tab-list add entry for `player` from its stored state, as Java and Bedrock packets.
     fn with_player_list_entry<R>(
         player: &Player,
@@ -5130,14 +5199,16 @@ impl World {
     /// Publishes a player from another world -> tab list first, Java drops spawns without it.
     pub fn add_arriving_player(&self, player: &Arc<Player>) {
         let id = player.gameprofile.id;
+        let mut not_shown = self.players_blind_to(id);
+        not_shown.push(id);
         Self::with_player_list_entry(player, |java, bedrock| {
-            self.broadcast_packet_except_editioned(&[id], java, bedrock);
+            self.broadcast_packet_except_editioned(&not_shown, java, bedrock);
         });
         for existing in self
             .players
             .load()
             .iter()
-            .filter(|p| p.gameprofile.id != id)
+            .filter(|p| p.gameprofile.id != id && player.can_see(&p.gameprofile.id))
         {
             Self::with_player_list_entry(existing, |java, bedrock| {
                 player.client.try_enqueue_packet_editioned(java, bedrock);
@@ -5215,24 +5286,11 @@ impl World {
             let uuid = player.gameprofile.id;
             let entity_id = player.entity_id();
 
-            let bedrock_remove_player = CPlayerList {
-                action: CPlayerList::ACTION_REMOVE,
-                entries: vec![PlayerListEntry {
-                    uuid,
-                    entity_unique_id: VarLong(entity_id as i64),
-                    username: player.gameprofile.name.clone(),
-                    xuid: String::new(),
-                    platform_chat_id: String::new(),
-                    build_platform: BuildPlatform::Unknown,
-                    skin: Skin::steve(),
-                    is_teacher: false,
-                    is_host: false,
-                    is_sub_client: false,
-                    player_color: [0, 0, 0, 0],
-                }],
-            };
-
-            self.broadcast_editioned(&CRemovePlayerInfo::new(&[uuid]), &bedrock_remove_player);
+            self.broadcast_packet_except_editioned(
+                &self.players_blind_to(uuid),
+                &CRemovePlayerInfo::new(&[uuid]),
+                &player.bedrock_player_list_removal(),
+            );
 
             self.broadcast_editioned(
                 &CRemoveEntities::new(&[entity_id.into()]),
