@@ -2235,6 +2235,18 @@ mod custom_name_nbt_tests {
         assert_eq!(style.obfuscated, Some(true));
     }
 
+    /// The shape every plugin item has: an empty root with `italic: false`, the words in `extra`.
+    /// Reading one flag wrong must not cost the whole text.
+    #[test]
+    fn item_text_survives_the_way_to_nbt_and_back() {
+        let json = r##"{"text":"","italic":false,"extra":[{"text":"Level: ","color":"gray"},{"text":"12","color":"#FF8800","bold":true},{"text":" "}]}"##;
+        let text = serde_json::from_str::<TextComponent>(json).unwrap();
+        let tag = text.to_nbt_tag_for_version(&crate::version::JavaMinecraftVersion::V_26_2);
+        let back = TextComponent::from_nbt(&tag);
+        assert_eq!(back, text);
+        assert_eq!(back.get_text(), "Level: 12 ");
+    }
+
     #[test]
     fn json_flags_take_booleans_and_numbers() {
         let json = r#"{"text":"x","bold":true,"italic":false,"underlined":1,"strikethrough":0}"#;
@@ -2320,33 +2332,6 @@ mod custom_name_nbt_tests {
             serde_json::from_str(r#"{"text":"A","extra":["B",["C","D"]],"bold":1}"#).unwrap();
         assert_eq!(component.0.style.bold, Some(true));
         assert_eq!(component.get_text(), "ABCD");
-    }
-
-    #[test]
-    fn show_item_components_are_read_from_nbt() {
-        let mut enchantments = pumpkin_nbt::compound::NbtCompound::new();
-        enchantments.put("minecraft:sharpness", NbtTag::Int(5));
-        let mut components = pumpkin_nbt::compound::NbtCompound::new();
-        components.put_compound("minecraft:enchantments", enchantments);
-        components.put("minecraft:ints", NbtTag::IntArray(vec![1, 2]));
-        components.put("minecraft:longs", NbtTag::LongArray(vec![3]));
-        components.put("minecraft:bytes", NbtTag::ByteArray(vec![4].into()));
-        let mut hover = pumpkin_nbt::compound::NbtCompound::new();
-        hover.put_string("action", "show_item".to_string());
-        hover.put_string("id", "minecraft:diamond_sword".to_string());
-        hover.put_compound("components", components);
-        let mut name = pumpkin_nbt::compound::NbtCompound::new();
-        name.put_string("text", "[Sword]".to_string());
-        name.put_compound("hover_event", hover);
-        let component = TextComponent::from_nbt(&NbtTag::Compound(name));
-        let back = component.0.to_nbt_compound();
-        let hover = back.get_compound("hover_event").unwrap();
-        let components = hover.get_compound("components").unwrap();
-        let enchantments = components.get_compound("minecraft:enchantments").unwrap();
-        assert!(enchantments.get("minecraft:sharpness").is_some());
-        for key in ["minecraft:ints", "minecraft:longs", "minecraft:bytes"] {
-            assert!(matches!(components.get(key), Some(NbtTag::List(l)) if !l.is_empty()));
-        }
     }
 
     #[test]

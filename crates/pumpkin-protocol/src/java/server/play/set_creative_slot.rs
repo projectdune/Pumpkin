@@ -54,3 +54,53 @@ impl crate::ClientPacket for SSetCreativeSlot {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::SSetCreativeSlot;
+    use crate::{ClientPacket, ServerPacket, codec::item_stack_seralizer::ItemStackSerializer};
+    use pumpkin_data::{
+        data_component_impl::{CustomNameImpl, LoreImpl},
+        item::Item,
+        item_stack::ItemStack,
+    };
+    use pumpkin_util::{text::TextComponent, version::JavaMinecraftVersion};
+    use std::borrow::Cow;
+
+    /// A creative client sends the server's own items back when its inventory opens, and the server
+    /// keeps what it reads: a name or lore lost here is gone from the item.
+    #[test]
+    fn an_item_sent_back_keeps_its_name_and_lore() {
+        let name: TextComponent = serde_json::from_str(
+            r#"{"text":"","italic":false,"extra":[{"text":"Pickaxe","color":"gold","bold":true}]}"#,
+        )
+        .unwrap();
+        let line: TextComponent = serde_json::from_str(
+            r#"{"text":"","italic":false,"extra":[{"text":"Level: ","color":"gray"},{"text":"12"}]}"#,
+        )
+        .unwrap();
+        let mut stack = ItemStack::new(1, &Item::NETHERITE_PICKAXE);
+        stack.set_data_component(CustomNameImpl { name: name.clone() });
+        stack.set_lore(vec![line.clone()]);
+
+        let version = JavaMinecraftVersion::V_26_3;
+        let mut bytes = Vec::new();
+        SSetCreativeSlot::new(36, ItemStackSerializer(Cow::Owned(stack)))
+            .write_packet_data(&mut bytes, &version)
+            .unwrap();
+        let back = SSetCreativeSlot::read(&mut bytes.as_slice(), &version)
+            .unwrap()
+            .clicked_item
+            .0
+            .into_owned();
+
+        assert_eq!(
+            back.get_data_component::<CustomNameImpl>().unwrap().name,
+            name
+        );
+        assert_eq!(
+            back.get_data_component::<LoreImpl>().unwrap().lines,
+            vec![line]
+        );
+    }
+}
