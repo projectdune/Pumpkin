@@ -1283,6 +1283,9 @@ interface player {
         /// Hides exactly these players from this one, online or not, and shows everyone else. Already
         /// works in the login event, before anyone is announced.
         set-hidden-players: func(ids: list<uuid>);
+        /// Hides exactly these entities, by id, from this player and shows every other. For players
+        /// use `set-hidden-players`.
+        set-hidden-entities: func(ids: list<u32>);
         /// Checks if this player can see another specified player.
         can-see: func(other: player) -> bool;
         /// Checks if this player can see another specified player.

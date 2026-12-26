@@ -540,6 +540,8 @@ pub struct Player {
     pub compass_target: AtomicCell<Option<pumpkin_util::math::position::BlockPos>>,
     pub respawn_location: AtomicCell<Option<pumpkin_util::math::position::BlockPos>>,
     pub hidden_players: Mutex<std::collections::HashSet<uuid::Uuid>>,
+    /// Entity ids this player doesn't see. They last as long as the entities do.
+    pub hidden_entities: Mutex<std::collections::HashSet<i32>>,
     pub advancements: Arc<Mutex<PlayerAdvancement>>,
     pub enchantment_seed: AtomicI32,
     pub fishing_bobber: AtomicI32,
@@ -837,6 +839,7 @@ impl Player {
             compass_target: AtomicCell::new(None),
             respawn_location: AtomicCell::new(None),
             hidden_players: Mutex::new(std::collections::HashSet::new()),
+            hidden_entities: Mutex::new(std::collections::HashSet::new()),
             fishing_bobber: AtomicI32::new(-1),
             bedrock_skin: ArcSwap::new(Arc::new(bedrock_skin)),
             seen_credits: AtomicBool::new(false),
@@ -4097,6 +4100,40 @@ impl Player {
         for id in before.difference(&ids) {
             world.show_player_to(self, *id);
         }
+    }
+
+    /// Hides exactly these entities, by id, and shows every other. For players use
+    /// [`Self::set_hidden_players`], which covers the tab list too.
+    pub fn set_hidden_entities(&self, ids: std::collections::HashSet<i32>) {
+        let changed: Vec<i32> = {
+            let mut hidden = self
+                .hidden_entities
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let changed = ids.symmetric_difference(&hidden).copied().collect();
+            *hidden = ids;
+            changed
+        };
+        if changed.is_empty() {
+            return;
+        }
+        let world = self.world();
+        let Some(player) = world.get_player_by_uuid(self.gameprofile.id) else {
+            return;
+        };
+        for id in changed {
+            if let Some(tracked) = world.entity_tracker.get_tracked_entity(id) {
+                tracked.update_player(&player, &world);
+            }
+        }
+    }
+
+    pub fn can_see_entity(&self, entity_id: i32) -> bool {
+        !self
+            .hidden_entities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&entity_id)
     }
 
     pub fn can_see(&self, other_id: &uuid::Uuid) -> bool {

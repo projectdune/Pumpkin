@@ -2792,9 +2792,10 @@ impl DataComponentCodec<Self> for ProfileImpl {
         } else {
             seq.write_bool(false)?;
         }
-        if self.model.is_some() {
+        if let Some(model) = &self.model {
             seq.write_bool(true)?;
-            seq.write_var_int(&VarInt(0))?;
+            // Whether it is the slim one.
+            seq.write_bool(model == "slim")?;
         } else {
             seq.write_bool(false)?;
         }

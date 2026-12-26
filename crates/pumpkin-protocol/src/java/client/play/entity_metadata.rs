@@ -498,6 +498,17 @@ impl MetadataSerializer for uuid::Uuid {
     }
 }
 
+impl MetadataSerializer for pumpkin_data::data_component_impl::ProfileImpl {
+    fn write_metadata(
+        &self,
+        writer: &mut impl std::io::Write,
+        _version: &JavaMinecraftVersion,
+    ) -> Result<(), WritingError> {
+        use crate::codec::data_component::DataComponentCodec;
+        self.serialize(writer)
+    }
+}
+
 impl MetadataSerializer for Option<uuid::Uuid> {
     fn write_metadata(
         &self,

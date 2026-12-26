@@ -1,6 +1,7 @@
 pub use crate::wit::pumpkin::plugin::display::{
     BillboardMode, BlockDisplayEntity, DisplayEntity, DisplayTransformation, InteractionEntity,
-    ItemDisplayEntity, ItemDisplayMode, Quaternionf, TextAlignment, TextDisplayEntity, Vector3f,
+    ItemDisplayEntity, ItemDisplayMode, MannequinEntity, MannequinSkin, Quaternionf, TextAlignment,
+    TextDisplayEntity, Vector3f,
 };
 use crate::wit::pumpkin::plugin::item_stack::ItemStack;
 use crate::wit::pumpkin::plugin::text::TextComponent;

@@ -8,8 +8,9 @@ use crate::{
         display::{
             BillboardMode, BlockDisplayEntity, DisplayEntity, DisplayTransformation, Host,
             HostBlockDisplayEntity, HostDisplayEntity, HostInteractionEntity,
-            HostItemDisplayEntity, HostTextDisplayEntity, InteractionEntity, ItemDisplayEntity,
-            ItemDisplayMode, Quaternionf, TextAlignment, TextDisplayEntity, Vector3f,
+            HostItemDisplayEntity, HostMannequinEntity, HostTextDisplayEntity, InteractionEntity,
+            ItemDisplayEntity, ItemDisplayMode, MannequinEntity, MannequinSkin, Quaternionf,
+            TextAlignment, TextDisplayEntity, Vector3f,
         },
         item_stack::ItemStack as WitHostItemStack,
         text::TextComponent,
@@ -22,6 +23,7 @@ use pumpkin_core::entity::decoration::display::{
     BlockDisplayEntity as InternalBlockDisplayEntity, DisplayEntity as InternalDisplayEntity,
     ItemDisplayEntity as InternalItemDisplayEntity, TextDisplayEntity as InternalTextDisplayEntity,
 };
+use pumpkin_data::data_component_impl::{ProfileImpl, ProfileProperty};
 use pumpkin_wasm_host_common::state::PluginHostState;
 
 impl Host for PluginHostState {}
@@ -810,6 +812,63 @@ impl HostInteractionEntity for PluginHostState {
     }
 
     fn drop(&mut self, rep: Resource<InteractionEntity>) -> wasmtime::Result<()> {
+        self.drop(rep)
+    }
+}
+
+impl HostMannequinEntity for PluginHostState {
+    fn from_entity(
+        &mut self,
+        entity: /* borrow */ Resource<Entity>,
+    ) -> wasmtime::Result<Option<Resource<MannequinEntity>>> {
+        if let Ok(entity) = Arc::downcast(self.get(&entity)?.clone()) {
+            Ok(Some(self.add(entity)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn get_entity(
+        &mut self,
+        mannequin: Resource<MannequinEntity>,
+    ) -> wasmtime::Result<Resource<Entity>> {
+        self.add(self.get(&mannequin)?.clone() as _)
+    }
+
+    fn set_skin(
+        &mut self,
+        mannequin: Resource<MannequinEntity>,
+        skin: MannequinSkin,
+    ) -> wasmtime::Result<()> {
+        let textures = (!skin.textures.is_empty()).then_some(ProfileProperty {
+            name: "textures".into(),
+            value: skin.textures,
+            signature: None,
+        });
+        let model = skin
+            .texture
+            .is_some()
+            .then_some(if skin.slim { "slim" } else { "wide" });
+        self.get(&mannequin)?.set_profile(ProfileImpl {
+            properties: textures.into_iter().collect(),
+            texture: skin.texture,
+            model: model.map(String::from),
+            ..ProfileImpl::default()
+        });
+        Ok(())
+    }
+
+    fn set_description(
+        &mut self,
+        mannequin: Resource<MannequinEntity>,
+        description: Option<Resource<TextComponent>>,
+    ) -> wasmtime::Result<()> {
+        let description = description.map(|text| self.take(text)).transpose()?;
+        self.get(&mannequin)?.set_description(description);
+        Ok(())
+    }
+
+    fn drop(&mut self, rep: Resource<MannequinEntity>) -> wasmtime::Result<()> {
         self.drop(rep)
     }
 }

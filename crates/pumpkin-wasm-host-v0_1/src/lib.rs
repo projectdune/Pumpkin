@@ -339,6 +339,9 @@ mod resource_with {
     impl FromResource for plugin::display::TextDisplayEntity {
         type Internal = Arc<pumpkin_core::entity::decoration::display::TextDisplayEntity>;
     }
+    impl FromResource for plugin::display::MannequinEntity {
+        type Internal = Arc<pumpkin_core::entity::decoration::mannequin::MannequinEntity>;
+    }
     impl FromResource for plugin::display::InteractionEntity {
         type Internal = Arc<pumpkin_core::entity::interaction::InteractionEntity>;
     }
