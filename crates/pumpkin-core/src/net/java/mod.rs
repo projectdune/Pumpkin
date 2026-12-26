@@ -1091,11 +1091,21 @@ impl JavaClient {
                 self.handle_use_item(player, &SUseItem::read(&mut payload, &version)?, server);
             }
             id if id == SCommandSuggestion::to_id(version) => {
-                self.handle_command_suggestion(
-                    player,
-                    &SCommandSuggestion::read(&mut payload, &version)?,
-                    server,
-                );
+                // Like commands: a plugin may answer, which must not hold up the tick.
+                let packet = SCommandSuggestion::read(&mut payload, &version)?;
+                let (request_id, input) = (packet.id, packet.command.to_string());
+                let client_platform = player.client.clone();
+                let player_c = player.clone();
+                let server_c = server.clone();
+                server.spawn_task(async move {
+                    if let ClientPlatform::Java(client) = client_platform.as_ref() {
+                        let packet = SCommandSuggestion {
+                            id: request_id,
+                            command: &input,
+                        };
+                        client.handle_command_suggestion(&player_c, &packet, &server_c);
+                    }
+                });
             }
             id if id == SPCookieResponse::to_id(version) => {
                 self.handle_cookie_response(&SPCookieResponse::read(&mut payload, &version)?);

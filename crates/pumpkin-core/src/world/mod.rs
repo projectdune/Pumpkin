@@ -224,7 +224,7 @@ pub struct MineRules {
     pub max: BlockPos,
     /// Whether blocks broken by players drop anything (items and experience).
     pub drops: bool,
-    /// Players in this world take no damage and their food level doesn't change.
+    /// Players in this world take no damage and their food bar stays full.
     pub invulnerable: bool,
     /// Whether left-clicks (digging a block, swinging at air) fire `PlayerInteractEvent`.
     pub left_click_events: bool,

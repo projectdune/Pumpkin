@@ -996,7 +996,7 @@ interface %world {
         max: block-pos,
         /// Whether blocks broken by players drop anything (items and experience).
         drops: bool,
-        /// Players in the world take no damage and their food level doesn't change.
+        /// Players in the world take no damage and their food bar stays full.
         invulnerable: bool,
         /// Whether left-clicks (digging, swinging at air) fire the player-interact event.
         left-click-events: bool,
