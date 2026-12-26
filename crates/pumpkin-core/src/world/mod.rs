@@ -3462,6 +3462,7 @@ impl World {
         let gamemode = player.gamemode.load();
         let mut not_shown = self.players_blind_to(gameprofile.id);
         not_shown.push(gameprofile.id);
+        self.replace_tab_entries(gameprofile.id);
         self.broadcast_packet_except_editioned(
             &not_shown,
             &CPlayerInfoUpdate::new(
@@ -3753,6 +3754,7 @@ impl World {
         let player_info_update = CPlayerInfoUpdate::new(Self::TAB_LIST_ADD_FLAGS, &java_player);
 
         let mut not_shown = self.players_blind_to(gameprofile.id);
+        self.replace_tab_entries(gameprofile.id);
         self.broadcast_packet_except_editioned(
             &not_shown,
             &player_info_update,
@@ -5119,6 +5121,14 @@ impl World {
             .collect()
     }
 
+    /// Everyone here who may see this player drops a stand-in entry for them (`Player::add_tab_entry`),
+    /// ahead of the real one.
+    fn replace_tab_entries(&self, id: Uuid) {
+        for viewer in self.players.load().iter().filter(|p| p.can_see(&id)) {
+            viewer.replace_tab_entry(id);
+        }
+    }
+
     /// Sends a change of a player's tab list entry to everyone here who may see them.
     pub fn broadcast_player_info(&self, id: Uuid, packet: &CPlayerInfoUpdate<'_>) {
         self.broadcast_packet_except(&self.players_blind_to(id), packet);
@@ -5151,6 +5161,7 @@ impl World {
         ) else {
             return;
         };
+        viewer.replace_tab_entry(id);
         Self::with_player_list_entry(&target, |java, bedrock| {
             viewer.client.try_enqueue_packet_editioned(java, bedrock);
         });
@@ -5201,6 +5212,7 @@ impl World {
         let id = player.gameprofile.id;
         let mut not_shown = self.players_blind_to(id);
         not_shown.push(id);
+        self.replace_tab_entries(id);
         Self::with_player_list_entry(player, |java, bedrock| {
             self.broadcast_packet_except_editioned(&not_shown, java, bedrock);
         });
@@ -5210,6 +5222,7 @@ impl World {
             .iter()
             .filter(|p| p.gameprofile.id != id && player.can_see(&p.gameprofile.id))
         {
+            player.replace_tab_entry(existing.gameprofile.id);
             Self::with_player_list_entry(existing, |java, bedrock| {
                 player.client.try_enqueue_packet_editioned(java, bedrock);
             });

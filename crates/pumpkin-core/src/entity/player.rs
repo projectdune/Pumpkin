@@ -532,6 +532,8 @@ pub struct Player {
     pub tab_list_order: AtomicI32,
     pub tab_list_latency: AtomicI32,
     pub tab_list_listed: AtomicBool,
+    /// Whom `add_tab_entry` listed for this player, until their own entry takes its place.
+    tab_entries: Mutex<std::collections::HashSet<uuid::Uuid>>,
     pub per_player_time: AtomicCell<Option<(u64, bool)>>,
     pub per_player_weather: AtomicCell<Option<PlayerWeather>>,
     pub custom_scoreboard: std::sync::Mutex<Option<CustomScoreboard>>,
@@ -828,6 +830,7 @@ impl Player {
             tab_list_order: AtomicI32::new(0),
             tab_list_latency: AtomicI32::new(0),
             tab_list_listed: AtomicBool::new(true),
+            tab_entries: Mutex::new(std::collections::HashSet::new()),
             per_player_time: AtomicCell::new(None),
             per_player_weather: AtomicCell::new(None),
             custom_scoreboard: std::sync::Mutex::new(None),
@@ -1050,6 +1053,10 @@ impl Player {
             | PlayerInfoFlags::UPDATE_LISTED
             | PlayerInfoFlags::UPDATE_LATENCY
             | PlayerInfoFlags::UPDATE_DISPLAY_NAME;
+        self.tab_entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id);
         // Actions go in the order of their flag bits.
         self.try_send_client_packet(&CPlayerInfoUpdate::new(
             flags.bits(),
@@ -1081,9 +1088,27 @@ impl Player {
 
     /// Takes an entry added with `add_tab_entry` out of this player's tab list.
     pub fn remove_tab_entry(&self, id: uuid::Uuid) {
+        self.tab_entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
         self.try_send_client_packet(&pumpkin_protocol::java::client::play::CRemovePlayerInfo {
             players: &[id],
         });
+    }
+
+    /// Makes way for the real tab list entry of a player who now shares this one's world. A client
+    /// keeps the first profile it got for an id, so an entry from `add_tab_entry` with no skin, or an
+    /// old one, would leave them without their skin for as long as it's listed.
+    pub(crate) fn replace_tab_entry(&self, id: uuid::Uuid) {
+        let listed = self
+            .tab_entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&id);
+        if listed {
+            self.remove_tab_entry(id);
+        }
     }
 
     pub fn set_tab_list_order(&self, order: i32) {
