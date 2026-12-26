@@ -168,4 +168,25 @@ interface display {
         get-last-attacker: func() -> option<uuid>;
         get-last-interaction: func() -> option<uuid>;
     }
+
+    /// Whose skin a mannequin wears.
+    record mannequin-skin {
+        /// The `textures` value of a player's profile: base64 JSON with an address on Mojang's
+        /// texture server. Empty for a texture of the client.
+        textures: string,
+        /// A texture every client has, such as `minecraft:entity/player/wide/kai`.
+        texture: option<string>,
+        /// Whether `texture` has the thin arms. A profile's skin knows by itself.
+        slim: bool,
+    }
+
+    /// Resource specifically for Mannequin entities: a player's body without a player.
+    resource mannequin-entity {
+        from-entity: static func(entity: borrow<entity>) -> option<mannequin-entity>;
+        get-entity: func() -> entity;
+
+        set-skin: func(skin: mannequin-skin);
+        /// The line below its name; `none` leaves it out.
+        set-description: func(description: option<text-component>);
+    }
 }

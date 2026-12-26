@@ -2202,6 +2202,16 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
         Ok(())
     }
 
+    fn set_hidden_entities(
+        &mut self,
+        player: Resource<Player>,
+        ids: Vec<u32>,
+    ) -> wasmtime::Result<()> {
+        let ids = ids.into_iter().map(u32::cast_signed).collect();
+        self.get(&player)?.set_hidden_entities(ids);
+        Ok(())
+    }
+
     fn can_see(
         &mut self,
         player: Resource<Player>,
