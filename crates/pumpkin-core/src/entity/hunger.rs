@@ -27,7 +27,19 @@ impl Default for HungerManager {
 }
 
 impl HungerManager {
+    /// Fills the food bar and forgets any exhaustion, so nothing is left to drain.
+    fn keep_full(&self) {
+        self.level.store(MAX_FOOD);
+        self.saturation.store(f32::from(MAX_FOOD));
+        self.exhaustion.store(0.0);
+    }
+
     pub fn tick(&self, player: &Player) {
+        // `Player::tick_health` tells the client when the level changed.
+        if player.is_kept_fed() {
+            self.keep_full();
+        }
+
         let mut level = self.level.load();
         let mut saturation = self.saturation.load();
         let mut exhaustion = self.exhaustion.load();
@@ -182,3 +194,22 @@ impl NBTStorage for HungerManager {
 }
 
 impl NBTStorageInit for HungerManager {}
+
+#[cfg(test)]
+mod tests {
+    use super::{HungerManager, MAX_FOOD};
+
+    #[test]
+    fn keep_full_refills_and_clears_exhaustion() {
+        let hunger = HungerManager::default();
+        hunger.set_level(3);
+        hunger.set_saturation(0.0);
+        hunger.add_exhaustion(30.0);
+
+        hunger.keep_full();
+
+        assert_eq!(hunger.level.load(), MAX_FOOD);
+        assert!((hunger.saturation.load() - f32::from(MAX_FOOD)).abs() < f32::EPSILON);
+        assert!(hunger.get_exhaustion().abs() < f32::EPSILON);
+    }
+}

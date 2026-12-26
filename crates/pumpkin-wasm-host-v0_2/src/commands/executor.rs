@@ -142,8 +142,9 @@ impl SuggestionProvider for WasmCommandSuggestionProvider {
             plugin.func_handle_command_suggestion()
         };
 
+        // The console asks from its own thread, which has no Tokio runtime.
         tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
+            self.server.runtime.block_on(async {
                 match self
                     .plugin
                     .store

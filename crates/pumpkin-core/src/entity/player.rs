@@ -4588,12 +4588,22 @@ impl Player {
         health > 0.0 && health < max_health
     }
 
+    /// Whether this player's world has rules (`MineRules::invulnerable`) that keep the food bar full.
+    pub fn is_kept_fed(&self) -> bool {
+        self.world()
+            .mine_rules
+            .load()
+            .as_ref()
+            .is_some_and(|rules| rules.invulnerable)
+    }
+
     pub fn add_exhaustion(&self, exhaustion: f32) {
         if self
             .abilities
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .invulnerable
+            || self.is_kept_fed()
         {
             return;
         }
@@ -4819,13 +4829,7 @@ impl Player {
     }
 
     pub fn set_food_level(&self, food_level: u8) {
-        if self
-            .world()
-            .mine_rules
-            .load()
-            .as_ref()
-            .is_some_and(|rules| rules.invulnerable)
-        {
+        if self.is_kept_fed() {
             return;
         }
         let mut food_event =

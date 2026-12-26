@@ -12,6 +12,8 @@ use crate::command::context::command_context::CommandContext;
 use crate::command::errors::error_types::CommandErrorType;
 use crate::command::node::dispatcher::CommandDispatcher;
 use crate::command::node::{CommandExecutor, CommandExecutorResult};
+use crate::command::suggestion::provider::{SuggestionProvider, SuggestionProviderResult};
+use crate::command::suggestion::suggestions::SuggestionsBuilder;
 use crate::data::SaveJSONConfiguration;
 
 const DESCRIPTION: &str = "unbans a ip";
@@ -68,6 +70,25 @@ impl CommandExecutor for PardonIpExecutor {
     }
 }
 
+struct BannedIpSuggestionProvider;
+
+impl SuggestionProvider for BannedIpSuggestionProvider {
+    fn suggest(
+        &self,
+        context: &CommandContext,
+        builder: SuggestionsBuilder,
+    ) -> SuggestionProviderResult {
+        let banned = context
+            .server()
+            .data
+            .banned_ip_list
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let addresses = banned.banned_ips.iter().map(|entry| entry.ip.to_string());
+        builder.filter_and_suggest_iter(addresses).build()
+    }
+}
+
 pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistry) {
     registry.register_permission_or_panic(Permission::new(
         PERMISSION,
@@ -75,9 +96,11 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
         PermissionDefault::Op(PermissionLvl::Three),
     ));
 
-    let cmd = command("pardon-ip", DESCRIPTION)
-        .requires(PERMISSION)
-        .then(argument("target", StringArgumentType::SingleWord).executes(PardonIpExecutor));
+    let cmd = command("pardon-ip", DESCRIPTION).requires(PERMISSION).then(
+        argument("target", StringArgumentType::SingleWord)
+            .suggests(BannedIpSuggestionProvider)
+            .executes(PardonIpExecutor),
+    );
 
     dispatcher.register(cmd);
 }

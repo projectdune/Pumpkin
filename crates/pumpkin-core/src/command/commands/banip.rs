@@ -12,6 +12,8 @@ use crate::command::context::command_context::CommandContext;
 use crate::command::errors::error_types::CommandErrorType;
 use crate::command::node::dispatcher::CommandDispatcher;
 use crate::command::node::{CommandExecutor, CommandExecutorResult};
+use crate::command::suggestion::provider::{SuggestionProvider, SuggestionProviderResult};
+use crate::command::suggestion::suggestions::SuggestionsBuilder;
 use crate::data::SaveJSONConfiguration;
 use crate::data::banlist_serializer::BannedIpEntry;
 use crate::entity::EntityBase;
@@ -130,6 +132,25 @@ impl CommandExecutor for BanIpExecutor {
     }
 }
 
+/// The target is an address or the name of someone online; only the names can be suggested.
+struct OnlinePlayerSuggestionProvider;
+
+impl SuggestionProvider for OnlinePlayerSuggestionProvider {
+    fn suggest(
+        &self,
+        context: &CommandContext,
+        builder: SuggestionsBuilder,
+    ) -> SuggestionProviderResult {
+        let names = context
+            .server()
+            .get_all_players()
+            .into_iter()
+            .filter(|player| context.source.sees(player))
+            .map(|player| player.gameprofile.name.clone());
+        builder.filter_and_suggest_iter(names).build()
+    }
+}
+
 pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistry) {
     registry.register_permission_or_panic(Permission::new(
         PERMISSION,
@@ -139,6 +160,7 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
 
     let cmd = command("ban-ip", DESCRIPTION).requires(PERMISSION).then(
         argument("target", StringArgumentType::SingleWord)
+            .suggests(OnlinePlayerSuggestionProvider)
             .executes(BanIpExecutor { has_reason: false })
             .then(
                 argument("reason", StringArgumentType::GreedyPhrase)
