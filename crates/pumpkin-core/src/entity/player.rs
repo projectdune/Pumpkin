@@ -1091,13 +1091,72 @@ impl Player {
 
     /// Takes an entry added with `add_tab_entry` out of this player's tab list.
     pub fn remove_tab_entry(&self, id: uuid::Uuid) {
-        self.tab_entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&id);
+        self.remove_tab_entries(&[id]);
+    }
+
+    /// `remove_tab_entry` for several, in one packet.
+    pub fn remove_tab_entries(&self, ids: &[uuid::Uuid]) {
+        {
+            let mut entries = self
+                .tab_entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for id in ids {
+                entries.remove(id);
+            }
+        }
         self.try_send_client_packet(&pumpkin_protocol::java::client::play::CRemovePlayerInfo {
-            players: &[id],
+            players: ids,
         });
+    }
+
+    /// Lists rows that are no players, in one packet. Their list order puts them below everyone who
+    /// is (0), and spectator mode does so for clients that don't know the order; it also keeps them
+    /// out of the spectators' teleport menu. They show no name.
+    pub fn add_tab_fillers(
+        &self,
+        ids: &[uuid::Uuid],
+        name: &str,
+        textures: Option<(String, Option<String>)>,
+        latency: i32,
+    ) {
+        let properties: Vec<pumpkin_protocol::Property> = textures
+            .into_iter()
+            .map(|(value, signature)| pumpkin_protocol::Property {
+                name: "textures".into(),
+                value: value.into(),
+                signature: signature.map(Into::into),
+            })
+            .collect();
+        let no_name = TextComponent::empty();
+        let flags = PlayerInfoFlags::ADD_PLAYER
+            | PlayerInfoFlags::UPDATE_GAME_MODE
+            | PlayerInfoFlags::UPDATE_LISTED
+            | PlayerInfoFlags::UPDATE_LATENCY
+            | PlayerInfoFlags::UPDATE_DISPLAY_NAME
+            | PlayerInfoFlags::UPDATE_LIST_PRIORITY
+            | PlayerInfoFlags::UPDATE_HAT;
+        // Actions go in the order of their flag bits.
+        let actions = [
+            PlayerAction::AddPlayer {
+                name,
+                properties: &properties,
+            },
+            PlayerAction::UpdateGameMode(VarInt(GameMode::Spectator as i32)),
+            PlayerAction::UpdateListed(true),
+            PlayerAction::UpdateLatency(VarInt(latency)),
+            PlayerAction::UpdateDisplayName(Some(&no_name)),
+            PlayerAction::UpdateListOrder(VarInt(-1)),
+            PlayerAction::UpdateHat(true),
+        ];
+        let rows: Vec<_> = ids
+            .iter()
+            .map(|id| pumpkin_protocol::java::client::play::Player {
+                uuid: *id,
+                actions: &actions,
+            })
+            .collect();
+        self.try_send_client_packet(&CPlayerInfoUpdate::new(flags.bits(), &rows));
     }
 
     /// Makes way for the real tab list entry of a player who now shares this one's world. A client
@@ -4462,6 +4521,8 @@ impl Player {
                 new_world.send_center_chunk(&player).await;
 
                 player.request_teleport(position, yaw, pitch);
+                // The client's new player entity starts without effects.
+                self.send_active_effects();
 
                 let mut changed_world_event = crate::plugin::api::events::player::player_changed_world::PlayerChangedWorldEvent {
                     player: player.clone(),
