@@ -323,6 +323,8 @@ use super::{Entity, EntityBase, NBTStorage, NBTStorageInit};
 use pumpkin_data::potion::Effect;
 const MAX_CACHED_SIGNATURES: u8 = 128; // Vanilla: 128
 const MAX_PREVIOUS_MESSAGES: u8 = 20; // Vanilla: 20
+/// From this many players in a world, chunk packets are kept for the next player.
+const SHARED_CHUNKS_FROM: usize = 4;
 
 fn write_root_vehicle(nbt: &mut NbtCompound, uuid: Uuid) {
     let value = uuid.as_u128();
@@ -3074,9 +3076,8 @@ impl Player {
             },
             |batch| match self.client.as_ref() {
                 ClientPlatform::Java(_) => {
-                    let mut per_player_cache = rustc_hash::FxHashMap::default();
-                    let encoded =
-                        crate::net::ChunkSender::encode_batch(&batch, &mut per_player_cache);
+                    let share = world.players.load().len() >= SHARED_CHUNKS_FROM;
+                    let encoded = crate::net::ChunkSender::encode_batch(&batch, share);
                     let current_epoch = self.chunk_send_epoch.load(Ordering::Relaxed);
                     let (sent, total_sent_chunks) = self.chunk_sender.try_lock().map_or_else(
                         |_| (Vec::new(), 0),

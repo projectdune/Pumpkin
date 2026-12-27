@@ -2,7 +2,6 @@ use bytes::Bytes;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::num::NonZero;
-use std::sync::{Arc, Weak};
 
 use crate::net::java::chunk_data::CChunkData;
 use pumpkin_data::packet::CURRENT_MC_VERSION;
@@ -42,22 +41,9 @@ pub struct PreparedBatch {
     pub target_version: JavaMinecraftVersion,
 }
 
-#[derive(Clone)]
 pub struct EncodedChunk {
     pub position: Vector2<i32>,
     pub payload: Bytes,
-    pub chunk_ref: Weak<ChunkData>,
-}
-
-impl EncodedChunk {
-    #[must_use]
-    pub fn is_fresh_for(&self, candidate: &PreparedChunk) -> bool {
-        let Some(held) = self.chunk_ref.upgrade() else {
-            return false;
-        };
-
-        self.position == candidate.position && Arc::ptr_eq(&held, &candidate.chunk)
-    }
 }
 
 #[derive(Debug)]
@@ -271,53 +257,33 @@ impl ChunkSender {
         })
     }
 
-    pub fn encode_batch(
-        batch: &PreparedBatch,
-        cache: &mut FxHashMap<Vector2<i32>, EncodedChunk>,
-    ) -> Vec<EncodedChunk> {
-        let cached_map = &*cache;
-
-        let encoded_results: Vec<Option<EncodedChunk>> = batch
+    /// Encodes the batch's chunks. With `share`, a chunk's packet is kept with the chunk and
+    /// serves every player until something in it changes: worth its memory (about 110 KB a
+    /// chunk) only where several players see the same chunks.
+    #[must_use]
+    pub fn encode_batch(batch: &PreparedBatch, share: bool) -> Vec<EncodedChunk> {
+        batch
             .chunks
             .par_iter()
-            .map(|candidate| {
-                let pos = candidate.position;
-                if let Some(cached) = cached_map.get(&pos)
-                    && cached.is_fresh_for(candidate)
-                {
-                    return Some(cached.clone());
-                }
-
+            .filter_map(|candidate| {
                 let chunk = &candidate.chunk;
-                let mut chunk_buf = Vec::with_capacity(32 * 1024);
-                if chunk_buf
-                    .write_var_int(&VarInt(CChunkData::to_id(CURRENT_MC_VERSION)))
-                    .is_err()
-                {
-                    return None;
-                }
-                if CChunkData(chunk)
-                    .write_packet_data(&mut chunk_buf, &CURRENT_MC_VERSION)
-                    .is_err()
-                {
-                    return None;
-                }
-
+                let shared = share.then(|| chunk.shared_packet()).flatten();
+                let payload = if let Some(packet) = shared {
+                    packet
+                } else {
+                    let revision = chunk.packet_revision();
+                    let packet = encode_chunk(chunk)?;
+                    if share {
+                        chunk.share_packet(revision, packet.clone());
+                    }
+                    packet
+                };
                 Some(EncodedChunk {
-                    position: pos,
-                    payload: Bytes::from(chunk_buf),
-                    chunk_ref: Arc::downgrade(chunk),
+                    position: candidate.position,
+                    payload,
                 })
             })
-            .collect();
-
-        let mut output = Vec::with_capacity(encoded_results.len());
-        for encoded in encoded_results.into_iter().flatten() {
-            cache.insert(encoded.position, encoded.clone());
-            output.push(encoded);
-        }
-
-        output
+            .collect()
     }
 
     pub fn commit_batch(
@@ -405,6 +371,17 @@ impl ChunkSender {
     }
 }
 
+fn encode_chunk(chunk: &ChunkData) -> Option<Bytes> {
+    let mut packet = Vec::with_capacity(32 * 1024);
+    packet
+        .write_var_int(&VarInt(CChunkData::to_id(CURRENT_MC_VERSION)))
+        .ok()?;
+    CChunkData(chunk)
+        .write_packet_data(&mut packet, &CURRENT_MC_VERSION)
+        .ok()?;
+    Some(Bytes::from(packet))
+}
+
 impl Default for ChunkSender {
     fn default() -> Self {
         Self::new()
@@ -414,6 +391,27 @@ impl Default for ChunkSender {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pumpkin_data::Block;
+    use std::sync::Arc;
+
+    #[test]
+    fn players_share_a_chunk_packet_until_the_chunk_changes() {
+        let batch = batch_for(Vector2::new(3, -2), 0);
+        let chunk = &batch.chunks[0].chunk;
+        let encode = |share| ChunkSender::encode_batch(&batch, share).remove(0).payload;
+
+        let first = encode(true);
+        assert_eq!(encode(true).as_ptr(), first.as_ptr());
+        assert_ne!(encode(false).as_ptr(), first.as_ptr());
+
+        chunk
+            .section
+            .set_block_absolute_y(1, 64, 1, Block::STONE.default_state.id);
+        let changed = encode(true);
+        assert_ne!(changed, first);
+        assert_eq!(changed, encode(false));
+        assert_eq!(encode(true).as_ptr(), changed.as_ptr());
+    }
 
     #[test]
     fn bedrock_batch_moves_pending_chunks_to_sent() {

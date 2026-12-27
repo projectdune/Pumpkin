@@ -457,7 +457,7 @@ mod tests {
         use crate::{
             chunk::{
                 ChunkHeightmaps, ChunkLight, ChunkSections,
-                format::anvil::SingleChunkDataSerializer,
+                format::anvil::SingleChunkDataSerializer, tracked::TrackedMutex,
             },
             tick::scheduler::ChunkTickScheduler,
         };
@@ -482,19 +482,20 @@ mod tests {
 
         let chunk = ChunkData {
             section: sections,
-            heightmap: Mutex::new(ChunkHeightmaps::default()),
+            heightmap: TrackedMutex::new(ChunkHeightmaps::default()),
             x: chunk_pos.x,
             z: chunk_pos.y,
             block_ticks: ChunkTickScheduler::default(),
             fluid_ticks: ChunkTickScheduler::default(),
-            pending_block_entities: Mutex::new(FxHashMap::default()),
-            light_engine: Mutex::new(ChunkLight::default()),
+            pending_block_entities: TrackedMutex::new(FxHashMap::default()),
+            light_engine: TrackedMutex::new(ChunkLight::default()),
             light_populated: AtomicBool::new(true),
             status: ChunkStatus::Full,
             dirty: AtomicBool::new(false),
             blending_data: None,
             inhabited_time: AtomicU64::new(12345),
             custom_data: Mutex::new(NbtCompound::default()),
+            shared_packet: std::sync::Mutex::default(),
         };
         chunk.set_custom_data("test_ns", "flag", NbtTag::Int(99));
 

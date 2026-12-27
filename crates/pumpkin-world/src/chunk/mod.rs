@@ -10,14 +10,17 @@ use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::math::position::BlockPos;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use bytes::Bytes;
 use std::sync::RwLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use thiserror::Error;
+use tracked::{TrackedMutex, TrackedRwLock};
 
 pub mod format;
 pub mod io;
 pub mod palette;
+pub mod tracked;
 
 // TODO
 pub const CHUNK_WIDTH: usize = BlockPalette::SIZE;
@@ -69,19 +72,21 @@ pub enum CompressionError {
 pub struct ChunkData {
     pub section: ChunkSections,
     /// See `https://minecraft.wiki/w/Heightmap` for more info
-    pub heightmap: std::sync::Mutex<ChunkHeightmaps>,
+    pub heightmap: TrackedMutex<ChunkHeightmaps>,
     pub x: i32,
     pub z: i32,
     pub block_ticks: ChunkTickScheduler<&'static Block>,
     pub fluid_ticks: ChunkTickScheduler<&'static Fluid>,
-    pub pending_block_entities: std::sync::Mutex<FxHashMap<BlockPos, NbtCompound>>,
-    pub light_engine: std::sync::Mutex<ChunkLight>,
+    pub pending_block_entities: TrackedMutex<FxHashMap<BlockPos, NbtCompound>>,
+    pub light_engine: TrackedMutex<ChunkLight>,
     pub light_populated: AtomicBool,
     pub status: ChunkStatus,
     pub blending_data: Option<crate::generation::blender::blending_data::BlendingData>,
     pub dirty: AtomicBool,
     pub inhabited_time: AtomicU64,
     pub custom_data: std::sync::Mutex<NbtCompound>,
+    /// The chunk's packet and the `packet_revision` it was made from.
+    pub shared_packet: std::sync::Mutex<Option<(u64, Bytes)>>,
 }
 
 pub struct ChunkEntityData {
@@ -105,10 +110,10 @@ pub struct ChunkEntityData {
 /// - Subchunks: 24 separate subchunks are stored.
 pub struct ChunkSections {
     pub count: usize,
-    pub block_sections: RwLock<Box<[BlockPalette]>>,
+    pub block_sections: TrackedRwLock<Box<[BlockPalette]>>,
     pub random_tick_sections: RwLock<Option<Box<[RandomTickSectionCache]>>>,
     pub randomly_ticking_mask: std::sync::atomic::AtomicU32,
-    pub biome_sections: RwLock<Box<[BiomePalette]>>,
+    pub biome_sections: TrackedRwLock<Box<[BiomePalette]>>,
     pub min_y: i32,
 }
 
@@ -345,10 +350,10 @@ impl ChunkSections {
 
         Self {
             count: num_sections,
-            block_sections: RwLock::new(block_sections),
+            block_sections: TrackedRwLock::new(block_sections),
             random_tick_sections: RwLock::new(random_tick_sections),
             randomly_ticking_mask: std::sync::atomic::AtomicU32::new(randomly_ticking_mask),
-            biome_sections: RwLock::new(biome_sections),
+            biome_sections: TrackedRwLock::new(biome_sections),
             min_y,
         }
     }
@@ -370,10 +375,10 @@ impl ChunkSections {
 
         Self {
             count,
-            block_sections: RwLock::new(block_sections),
+            block_sections: TrackedRwLock::new(block_sections),
             random_tick_sections: RwLock::new(random_tick_sections),
             randomly_ticking_mask: std::sync::atomic::AtomicU32::new(randomly_ticking_mask),
-            biome_sections: RwLock::new(biome_sections),
+            biome_sections: TrackedRwLock::new(biome_sections),
             min_y,
         }
     }
@@ -628,23 +633,54 @@ impl ChunkSections {
 }
 
 impl ChunkData {
+    /// Grows with every change to something the chunk's packet is made of. Read it before
+    /// building the packet: a change made meanwhile then leaves the packet out of date.
+    #[must_use]
+    pub fn packet_revision(&self) -> u64 {
+        self.section.block_sections.changes()
+            + self.section.biome_sections.changes()
+            + self.heightmap.changes()
+            + self.pending_block_entities.changes()
+            + self.light_engine.changes()
+    }
+
+    /// The packet left by `share_packet`, if nothing in it has changed since.
+    #[must_use]
+    pub fn shared_packet(&self) -> Option<Bytes> {
+        let mut shared = self
+            .shared_packet
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        shared.take_if(|(revision, _)| *revision != self.packet_revision());
+        shared.as_ref().map(|(_, packet)| packet.clone())
+    }
+
+    /// Keeps a packet built after `packet_revision` was read, for the next player.
+    pub fn share_packet(&self, revision: u64, packet: Bytes) {
+        *self
+            .shared_packet
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((revision, packet));
+    }
+
     #[must_use]
     pub fn empty(x: i32, z: i32) -> Self {
         Self {
             section: ChunkSections::new(24, -64),
-            heightmap: std::sync::Mutex::new(ChunkHeightmaps::default()),
+            heightmap: TrackedMutex::new(ChunkHeightmaps::default()),
             x,
             z,
             block_ticks: ChunkTickScheduler::default(),
             fluid_ticks: ChunkTickScheduler::default(),
-            pending_block_entities: std::sync::Mutex::new(FxHashMap::default()),
-            light_engine: std::sync::Mutex::new(ChunkLight::default()),
+            pending_block_entities: TrackedMutex::new(FxHashMap::default()),
+            light_engine: TrackedMutex::new(ChunkLight::default()),
             light_populated: std::sync::atomic::AtomicBool::new(false),
             status: ChunkStatus::Full,
             blending_data: None,
             dirty: std::sync::atomic::AtomicBool::new(false),
             inhabited_time: std::sync::atomic::AtomicU64::new(0),
             custom_data: std::sync::Mutex::new(NbtCompound::new()),
+            shared_packet: std::sync::Mutex::default(),
         }
     }
 

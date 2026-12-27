@@ -1,6 +1,7 @@
 use crate::chunk::{
     ChunkData, ChunkHeightmapType, ChunkHeightmaps, ChunkLight, ChunkSections,
     palette::{BiomePalette, BlockPalette},
+    tracked::TrackedMutex,
 };
 use crate::generation::biome_coords;
 use crate::tick::scheduler::ChunkTickScheduler;
@@ -276,19 +277,20 @@ impl Chunk {
             self,
             Self::Level(Arc::new(ChunkData {
                 section: ChunkSections::new(0, 0),
-                heightmap: Mutex::default(),
+                heightmap: TrackedMutex::default(),
                 x: 0,
                 z: 0,
                 block_ticks: ChunkTickScheduler::default(),
                 fluid_ticks: ChunkTickScheduler::default(),
-                pending_block_entities: Mutex::default(),
-                light_engine: Mutex::new(ChunkLight::default()),
+                pending_block_entities: TrackedMutex::default(),
+                light_engine: TrackedMutex::new(ChunkLight::default()),
                 light_populated: AtomicBool::new(false),
                 status: ChunkStatus::Empty,
                 blending_data: None,
                 dirty: AtomicBool::new(false),
                 inhabited_time: AtomicU64::new(0),
                 custom_data: Mutex::new(NbtCompound::new()),
+                shared_packet: std::sync::Mutex::default(),
             })),
         ) {
             Self::Proto(proto) => proto,
@@ -322,20 +324,21 @@ impl Chunk {
         }
 
         let chunk = ChunkData {
-            light_engine: Mutex::new(light_data),
+            light_engine: TrackedMutex::new(light_data),
             light_populated: AtomicBool::new(is_lit),
             section: sections,
-            heightmap: Mutex::new(heightmaps),
+            heightmap: TrackedMutex::new(heightmaps),
             x: proto_chunk.x,
             z: proto_chunk.z,
             dirty: AtomicBool::new(true),
             block_ticks: ChunkTickScheduler::default(),
             fluid_ticks: ChunkTickScheduler::from_iter(proto_chunk.fluid_ticks),
-            pending_block_entities: Mutex::new(pending_block_entities),
+            pending_block_entities: TrackedMutex::new(pending_block_entities),
             status: proto_chunk.stage.into(),
             blending_data: proto_chunk.blending_data,
             inhabited_time: AtomicU64::new(0),
             custom_data: Mutex::new(NbtCompound::new()),
+            shared_packet: std::sync::Mutex::default(),
         };
 
         *self = Self::Level(Arc::new(chunk));
