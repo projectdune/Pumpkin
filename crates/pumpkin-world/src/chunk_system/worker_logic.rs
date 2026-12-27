@@ -5,6 +5,7 @@ use crate::ProtoChunk;
 use crate::chunk::format::LightContainer;
 use crate::chunk::io::LoadedData::Loaded;
 use crate::chunk::io::{FileIO, LoadedData, run_blocking};
+use crate::generation::generator::WorldGenerator;
 use crate::level::Level;
 use pumpkin_config::lighting::LightingEngineConfig;
 use pumpkin_data::chunk::ChunkStatus;
@@ -285,6 +286,7 @@ pub fn run_generation(
     mut cache: Cache,
     stage: StagedChunkEnum,
     level: &Level,
+    generator: &WorldGenerator,
 ) -> RecvChunk {
     let portal = level.world_portal.load_full();
     let Some(portal_ref) = portal.as_deref() else {
@@ -297,12 +299,7 @@ pub fn run_generation(
     };
     // Run generation with panic catching
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        cache.advance(
-            stage,
-            &level.world_gen.load(),
-            portal_ref,
-            &level.lighting_config,
-        );
+        cache.advance(stage, generator, portal_ref, &level.lighting_config);
         cache // Return cache on success
     }));
 

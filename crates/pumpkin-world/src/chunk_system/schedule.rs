@@ -9,6 +9,7 @@ use super::{
     LevelChannel,
 };
 use crate::chunk::io::Dirtiable;
+use crate::generation::generator::WorldGenerator;
 use crate::level::{Level, LoadedChunkChange, SyncChunk};
 use dashmap::DashMap;
 use pumpkin_config::lighting::LightingEngineConfig;
@@ -23,19 +24,47 @@ use std::thread;
 use std::time::Duration;
 use tracing::{debug, error, info, trace, warn};
 
+/// How many threads each of the two pools below has.
+fn generation_threads() -> usize {
+    let cpus = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    (cpus / 2).clamp(2, 16)
+}
+
 /// The threads that generate chunks, shared by every world. A server with one world per player
 /// would otherwise have more generation threads than all its other threads together, and more
 /// of them running at once than it has cores.
-fn generation_pool() -> &'static rayon::ThreadPool {
-    static POOL: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
-        let cpus = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+///
+/// Worlds with a plugin's generator (`custom`) have a pool of their own: their threads wait
+/// while the plugin is busy, and what keeps it busy may be waiting for a chunk of another world.
+fn generation_pool(custom: bool) -> &'static rayon::ThreadPool {
+    fn build(name: &'static str) -> rayon::ThreadPool {
         rayon::ThreadPoolBuilder::new()
-            .num_threads((cpus / 2).clamp(2, 16))
-            .thread_name(|i| format!("ChunkGen-{i}"))
+            .num_threads(generation_threads())
+            .thread_name(move |i| format!("{name}-{i}"))
             .build()
             .expect("Failed to build Chunk Generation ThreadPool")
+    }
+    static SERVER: LazyLock<rayon::ThreadPool> = LazyLock::new(|| build("ChunkGen"));
+    static PLUGINS: LazyLock<rayon::ThreadPool> = LazyLock::new(|| build("PluginChunkGen"));
+    if custom { &PLUGINS } else { &SERVER }
+}
+
+/// Runs `job` on the pool for the generator that `current` returns, and passes it that generator.
+fn spawn_generation(
+    current: impl Fn() -> Arc<WorldGenerator> + Send + 'static,
+    job: impl FnOnce(&WorldGenerator) + Send + 'static,
+) {
+    let is_custom = |generator: &WorldGenerator| matches!(generator, WorldGenerator::Custom(_));
+    let custom = is_custom(&current());
+    generation_pool(custom).spawn(move || {
+        let generator = current();
+        if !custom && is_custom(&generator) {
+            // The world got its plugin's generator while the job was waiting for a thread.
+            generation_pool(true).spawn(move || job(&generator));
+        } else {
+            job(&generator);
+        }
     });
-    &POOL
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -99,7 +128,6 @@ pub struct GenerationSchedule {
     listener: Arc<ChunkListener>,
     lighting_config: LightingEngineConfig,
     last_unload: std::time::Instant,
-    generation_pool: &'static rayon::ThreadPool,
 }
 
 impl GenerationSchedule {
@@ -155,8 +183,7 @@ impl GenerationSchedule {
             io_lock.clone(),
         ));
 
-        let generation_pool = generation_pool();
-        let max_in_flight = (generation_pool.current_num_threads() * 2) as u16;
+        let max_in_flight = (generation_threads() * 2) as u16;
 
         let level_sched = level;
         let lighting_config = level_sched.lighting_config;
@@ -185,7 +212,6 @@ impl GenerationSchedule {
                     chunk_map: HashMap::default(),
                     lighting_config,
                     last_unload: std::time::Instant::now(),
-                    generation_pool,
                 };
                 scheduler.work(&level_sched);
             })
@@ -1624,12 +1650,16 @@ impl GenerationSchedule {
                         let send_chunk = self.send_chunk.clone();
                         let level = level.clone();
 
-                        self.generation_pool.spawn(move || {
-                            let result = crate::chunk_system::worker_logic::run_generation(
-                                pos, cache, stage, &level,
-                            );
-                            let _ = send_chunk.send((pos, result));
-                        });
+                        let generator_of = level.clone();
+                        spawn_generation(
+                            move || generator_of.world_gen(),
+                            move |generator| {
+                                let result = crate::chunk_system::worker_logic::run_generation(
+                                    pos, cache, stage, &level, generator,
+                                );
+                                let _ = send_chunk.send((pos, result));
+                            },
+                        );
                     }
                 }
             }
@@ -1827,5 +1857,81 @@ impl GenerationSchedule {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{generation_threads, spawn_generation};
+    use crate::generation::generator::{CustomChunkGenerator, WorldGenerator, flat::FlatGenerator};
+    use pumpkin_data::dimension::Dimension;
+    use pumpkin_util::world_seed::Seed;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::thread::current;
+    use std::time::Duration;
+
+    const PATIENCE: Duration = Duration::from_secs(20);
+
+    struct Plugin;
+    impl CustomChunkGenerator for Plugin {
+        fn dimension(&self) -> &Dimension {
+            &Dimension::OVERWORLD
+        }
+        fn seed(&self) -> u64 {
+            0
+        }
+    }
+
+    fn plugin() -> Arc<WorldGenerator> {
+        Arc::new(WorldGenerator::Custom(Arc::new(Plugin)))
+    }
+
+    fn flat() -> Arc<WorldGenerator> {
+        let generator = FlatGenerator::new(
+            Seed(0),
+            Dimension::OVERWORLD,
+            Vec::new(),
+            "minecraft:plains".to_string(),
+        );
+        Arc::new(WorldGenerator::Flat(Box::new(generator)))
+    }
+
+    #[test]
+    fn plugin_worlds_waiting_for_their_plugin_do_not_hold_up_other_worlds() {
+        let (release, wait) = crossbeam::channel::bounded::<()>(0);
+        for _ in 0..generation_threads() {
+            let wait = wait.clone();
+            spawn_generation(plugin, move |_| {
+                let _ = wait.recv_timeout(PATIENCE);
+            });
+        }
+        let (done, result) = mpsc::channel();
+        spawn_generation(flat, move |_| done.send(()).unwrap());
+        assert_eq!(result.recv_timeout(PATIENCE / 2), Ok(()));
+        drop(release);
+    }
+
+    #[test]
+    fn a_world_that_got_a_plugins_generator_meanwhile_moves_to_the_other_pool() {
+        let asked = AtomicBool::new(false);
+        let (done, result) = mpsc::channel();
+        spawn_generation(
+            move || {
+                if asked.swap(true, Ordering::Relaxed) {
+                    plugin()
+                } else {
+                    flat()
+                }
+            },
+            move |generator| {
+                let is_custom = matches!(generator, WorldGenerator::Custom(_));
+                let thread = current().name().map(str::to_owned);
+                done.send((is_custom, thread)).unwrap();
+            },
+        );
+        let (is_custom, thread) = result.recv_timeout(PATIENCE).unwrap();
+        assert!(is_custom);
+        assert!(thread.unwrap().starts_with("PluginChunkGen"));
     }
 }
