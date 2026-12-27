@@ -1114,6 +1114,7 @@ impl GenerationSchedule {
         let Some(old) = self.graph.nodes.remove(node) else {
             return;
         };
+        self.changed = true;
         let mut edge = old.edge;
         while !edge.is_null() {
             let cur = self.graph.edges.remove(edge).expect("edge exists");
