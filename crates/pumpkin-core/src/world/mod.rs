@@ -2361,6 +2361,7 @@ impl World {
     pub fn tick_chunks(self: &Arc<Self>) {
         const BATCH_SIZE: usize = 32;
         const INHABITED_TIME_BATCH_SIZE: usize = 1024;
+        const INHABITED_TIME_INTERVAL: i64 = 20;
         let random_tick_speed = self.level_info.load().game_rules.random_tick_speed;
 
         let active_chunks = self
@@ -2489,8 +2490,17 @@ impl World {
             });
         }
 
+        // A chunk's inhabited time only counts in minutes, so it is written once a second.
+        let world_age = self
+            .level_time
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .world_age;
+        if world_age % INHABITED_TIME_INTERVAL != 0 {
+            return;
+        }
         // Batch these cheap lookups and atomic increments to avoid waking Rayon
-        // workers for tiny tasks every tick, while retaining parallelism for large sets.
+        // workers for tiny tasks, while retaining parallelism for large sets.
         let loaded_chunks = self.level.loaded_chunks.clone();
         let active_chunks_vec: Vec<_> = active_chunks.iter().copied().collect();
         active_chunks_vec
@@ -2498,7 +2508,9 @@ impl World {
             .with_min_len(INHABITED_TIME_BATCH_SIZE)
             .for_each(|pos| {
                 if let Some(chunk) = loaded_chunks.get(pos) {
-                    chunk.inhabited_time.fetch_add(1, Relaxed);
+                    chunk
+                        .inhabited_time
+                        .fetch_add(INHABITED_TIME_INTERVAL as u64, Relaxed);
                 }
             });
     }
