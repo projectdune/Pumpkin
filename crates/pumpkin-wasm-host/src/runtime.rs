@@ -8,7 +8,7 @@ use pumpkin_core::plugin::{Context, PluginMetadata, cache::calculate_hash_for_by
 use pumpkin_plugin_runtime::RuntimeSpawner;
 use pumpkin_wasm_host_common::{
     concurrent_store::{self, LegacySyncReentry, StoreMode},
-    plugin::{PluginApiVersion, PluginInitError, WasmPlugin, scan_component_names},
+    plugin::{BuiltChunks, PluginApiVersion, PluginInitError, WasmPlugin, scan_component_names},
     scheduler::TaskScheduler,
     signature,
     state::PluginHostState,
@@ -231,6 +231,7 @@ impl PluginRuntime {
             api_version,
             store,
             task_scheduler: Arc::clone(&self.task_scheduler),
+            built_chunks: BuiltChunks::default(),
         });
         let weak_plugin = Arc::downgrade(&wasm_plugin);
         wasm_plugin
