@@ -69,6 +69,7 @@ pub use explosion::{
     ExplosionInteraction, SimpleExplosionDamageCalculator,
 };
 use pumpkin_config::BasicConfiguration;
+use crate::net::java::chunk_data::light_of_sections;
 use pumpkin_data::block_properties::{blocks_movement, is_air};
 use pumpkin_data::block_rotation::{Mirror, Rotation};
 use pumpkin_data::data_component_impl::EquipmentSlot;
@@ -2117,6 +2118,23 @@ impl World {
         out
     }
 
+    /// Sends the light of the sections around a block that players got without
+    /// (`ChunkSender::encode_batch`): clients use it from now on.
+    fn send_light_left_out(&self, section: Vector3<i32>) {
+        for (dx, dz) in (-1..=1).flat_map(|dx| (-1..=1).map(move |dz| (dx, dz))) {
+            let pos = Vector2::new(section.x + dx, section.z + dz);
+            let Some(chunk) = self.level.loaded_chunks.get(&pos).map(|c| c.clone()) else {
+                continue;
+            };
+            let index = section.y - (chunk.section.min_y >> 4);
+            let near = u32::try_from(index).map_or(0, |i| (0b111u64 << i) >> 1);
+            let sections = chunk.take_light_left_out(near);
+            if sections != 0 {
+                self.broadcast_to_chunk(pos, &light_of_sections(&chunk, sections));
+            }
+        }
+    }
+
     #[expect(clippy::too_many_lines)]
     pub fn flush_block_updates(&self) {
         let mut block_state_updates_by_chunk_section: HashMap<
@@ -2145,6 +2163,9 @@ impl World {
                 continue;
             }
             let chunk_pos = Vector2::new(chunk_section.x, chunk_section.z);
+            if updates.iter().any(|(_, state)| !is_air(*state)) {
+                self.send_light_left_out(chunk_section);
+            }
             if updates.len() == 1 {
                 let (block_pos, block_state_id) = updates[0];
                 let be_block_id = BlockState::to_be_network_id(block_state_id);

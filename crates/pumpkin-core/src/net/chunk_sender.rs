@@ -1,10 +1,11 @@
 use bytes::Bytes;
+use dashmap::DashMap;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::hash::BuildHasher;
 use std::num::NonZero;
-use std::sync::{Arc, Weak};
 
-use crate::net::java::chunk_data::CChunkData;
+use crate::net::java::chunk_data::CPartlyLitChunk;
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_protocol::codec::var_int::VarInt;
 use pumpkin_protocol::java::client::play::{CChunkBatchEnd, CChunkBatchStart, CUnloadChunk};
@@ -42,21 +43,20 @@ pub struct PreparedBatch {
     pub target_version: JavaMinecraftVersion,
 }
 
-#[derive(Clone)]
 pub struct EncodedChunk {
     pub position: Vector2<i32>,
     pub payload: Bytes,
-    pub chunk_ref: Weak<ChunkData>,
+    chunk: SyncChunk,
+    /// The chunk's `packet_revision` from before the payload was built.
+    revision: u64,
+    light_left_out: u64,
 }
 
 impl EncodedChunk {
-    #[must_use]
-    pub fn is_fresh_for(&self, candidate: &PreparedChunk) -> bool {
-        let Some(held) = self.chunk_ref.upgrade() else {
-            return false;
-        };
-
-        self.position == candidate.position && Arc::ptr_eq(&held, &candidate.chunk)
+    /// Whether the chunk is still as in the payload, and the light missing there still to be sent.
+    fn is_current(&self) -> bool {
+        self.chunk.packet_revision() == self.revision
+            && self.chunk.is_light_left_out(self.light_left_out)
     }
 }
 
@@ -271,53 +271,41 @@ impl ChunkSender {
         })
     }
 
-    pub fn encode_batch(
+    /// Encodes the batch's chunks. With `share`, a chunk's packet is kept with the chunk and
+    /// serves every player until something in it changes: worth its memory (about 110 KB a
+    /// chunk) only where several players see the same chunks.
+    #[must_use]
+    pub fn encode_batch<S: BuildHasher + Clone + Sync>(
         batch: &PreparedBatch,
-        cache: &mut FxHashMap<Vector2<i32>, EncodedChunk>,
+        loaded: &DashMap<Vector2<i32>, SyncChunk, S>,
+        share: bool,
     ) -> Vec<EncodedChunk> {
-        let cached_map = &*cache;
-
-        let encoded_results: Vec<Option<EncodedChunk>> = batch
+        batch
             .chunks
             .par_iter()
-            .map(|candidate| {
-                let pos = candidate.position;
-                if let Some(cached) = cached_map.get(&pos)
-                    && cached.is_fresh_for(candidate)
-                {
-                    return Some(cached.clone());
-                }
-
+            .filter_map(|candidate| {
                 let chunk = &candidate.chunk;
-                let mut chunk_buf = Vec::with_capacity(32 * 1024);
-                if chunk_buf
-                    .write_var_int(&VarInt(CChunkData::to_id(CURRENT_MC_VERSION)))
-                    .is_err()
-                {
-                    return None;
-                }
-                if CChunkData(chunk)
-                    .write_packet_data(&mut chunk_buf, &CURRENT_MC_VERSION)
-                    .is_err()
-                {
-                    return None;
-                }
-
+                let revision = chunk.packet_revision();
+                let light_left_out = leave_out_light(chunk, loaded);
+                let shared = share.then(|| chunk.shared_packet(light_left_out)).flatten();
+                let payload = if let Some(packet) = shared {
+                    packet
+                } else {
+                    let packet = encode_chunk(chunk, light_left_out)?;
+                    if share {
+                        chunk.share_packet(revision, light_left_out, packet.clone());
+                    }
+                    packet
+                };
                 Some(EncodedChunk {
-                    position: pos,
-                    payload: Bytes::from(chunk_buf),
-                    chunk_ref: Arc::downgrade(chunk),
+                    position: candidate.position,
+                    payload,
+                    chunk: chunk.clone(),
+                    revision,
+                    light_left_out,
                 })
             })
-            .collect();
-
-        let mut output = Vec::with_capacity(encoded_results.len());
-        for encoded in encoded_results.into_iter().flatten() {
-            cache.insert(encoded.position, encoded.clone());
-            output.push(encoded);
-        }
-
-        output
+            .collect()
     }
 
     pub fn commit_batch(
@@ -347,7 +335,12 @@ impl ChunkSender {
 
             client.try_enqueue_packet(chunk.payload.clone());
 
-            self.pending_chunks.remove(&chunk.position);
+            // What changed since the payload was built may have been sent already, to a client
+            // that didn't have the chunk yet: it gets the chunk once more. Later changes follow
+            // the packet above, so this has to come after it.
+            if chunk.is_current() {
+                self.pending_chunks.remove(&chunk.position);
+            }
             self.sent_chunks.insert(chunk.position);
             dispatched_positions.push(chunk.position);
         }
@@ -405,6 +398,50 @@ impl ChunkSender {
     }
 }
 
+/// The sections to send without light: those with no block within a section of them. Clients keep no
+/// light there whatever they are sent, and most of a chunk is like that: its light is about 100 KB,
+/// also where it is the same everywhere. `World::send_light_left_out` sends it once a block comes near.
+fn leave_out_light<S: BuildHasher + Clone>(
+    chunk: &ChunkData,
+    loaded: &DashMap<Vector2<i32>, SyncChunk, S>,
+) -> u64 {
+    let far_from_blocks = || {
+        let mut far = chunk.air_sections();
+        let top = 1 << chunk.section.count.saturating_sub(1);
+        for (dx, dz) in (-1..=1).flat_map(|dx| (-1..=1).map(move |dz| (dx, dz))) {
+            if far == 0 {
+                break;
+            }
+            let near = loaded.get(&Vector2::new(chunk.x + dx, chunk.z + dz));
+            // Without a chunk there nobody knows what will come.
+            let air = near.map_or(0, |near| near.air_sections());
+            far &= air & (air << 1 | 1) & (air >> 1 | top);
+        }
+        far
+    };
+    let sections = far_from_blocks();
+    if sections == 0 {
+        return 0;
+    }
+    chunk.leave_out_light(sections);
+    // Once more: a block that came in between has not seen the line above.
+    sections & far_from_blocks()
+}
+
+fn encode_chunk(chunk: &ChunkData, light_left_out: u64) -> Option<Bytes> {
+    let mut packet = Vec::with_capacity(32 * 1024);
+    packet
+        .write_var_int(&VarInt(CPartlyLitChunk::to_id(CURRENT_MC_VERSION)))
+        .ok()?;
+    CPartlyLitChunk {
+        chunk,
+        light_left_out,
+    }
+    .write_packet_data(&mut packet, &CURRENT_MC_VERSION)
+    .ok()?;
+    Some(Bytes::from(packet))
+}
+
 impl Default for ChunkSender {
     fn default() -> Self {
         Self::new()
@@ -414,6 +451,110 @@ impl Default for ChunkSender {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::java::chunk_data::light_of_sections;
+    use pumpkin_data::Block;
+    use pumpkin_protocol::codec::bit_set::BitSet;
+    use pumpkin_world::chunk::format::LightContainer;
+    use std::sync::Arc;
+
+    #[test]
+    fn players_share_a_chunk_packet_until_the_chunk_changes() {
+        let batch = batch_for(Vector2::new(3, -2), 0);
+        let chunk = &batch.chunks[0].chunk;
+        let loaded = DashMap::new();
+        let encode = |share| {
+            ChunkSender::encode_batch(&batch, &loaded, share)
+                .remove(0)
+                .payload
+        };
+
+        let first = encode(true);
+        assert_eq!(encode(true).as_ptr(), first.as_ptr());
+        assert_ne!(encode(false).as_ptr(), first.as_ptr());
+
+        chunk
+            .section
+            .set_block_absolute_y(1, 64, 1, Block::STONE.default_state.id);
+        let changed = encode(true);
+        assert_ne!(changed, first);
+        assert_eq!(changed, encode(false));
+        assert_eq!(encode(true).as_ptr(), changed.as_ptr());
+    }
+
+    #[test]
+    fn light_is_left_out_away_from_blocks_until_one_comes() {
+        const LIGHT: usize = 2 * LightContainer::ARRAY_SIZE; // of the sky and of blocks
+        let batch = batch_for(Vector2::new(3, -2), 0);
+        let chunk = &batch.chunks[0].chunk;
+        {
+            let mut light = chunk.light_engine.lock().unwrap();
+            light.sky_light = vec![LightContainer::new_filled(15); 24].into();
+            light.block_light = vec![LightContainer::new_filled(15); 24].into();
+        }
+        let loaded = DashMap::new();
+        let lit_sections = |loaded: &DashMap<_, _>, share| {
+            ChunkSender::encode_batch(&batch, loaded, share)[0]
+                .payload
+                .len()
+                / LIGHT
+        };
+        assert_eq!(
+            lit_sections(&loaded, true),
+            24,
+            "nobody knows what is around it"
+        );
+        for (x, z) in (2..=4).flat_map(|x| (-3..=-1).map(move |z| (x, z))) {
+            loaded.insert(Vector2::new(x, z), ChunkData::empty_sync(x, z));
+        }
+        loaded.insert(Vector2::new(3, -2), chunk.clone());
+        assert_eq!(lit_sections(&loaded, true), 0);
+
+        // y 64 is in section 8.
+        let near = loaded.get(&Vector2::new(4, -1)).unwrap().clone();
+        near.section
+            .set_block_absolute_y(0, 64, 0, Block::STONE.default_state.id);
+        assert_eq!(chunk.take_light_left_out(0b111 << 7), 0b111 << 7);
+        assert_eq!(chunk.take_light_left_out(0b111 << 7), 0);
+        let sent = light_of_sections(chunk, 0b111 << 7).light_data;
+        assert_eq!(sent.sky_light_mask, BitSet::from_u64(0b111 << 8));
+        assert_eq!(sent.block_light_arrays, vec![vec![0xff; 2048]; 3]);
+
+        assert_eq!(lit_sections(&loaded, true), 3);
+        assert_eq!(chunk.take_light_left_out(0b111 << 7), 0);
+        assert_ne!(chunk.take_light_left_out(1 << 10), 0);
+
+        near.section
+            .set_block_absolute_y(0, -64, 0, Block::STONE.default_state.id);
+        near.section
+            .set_block_absolute_y(0, 319, 0, Block::STONE.default_state.id);
+        assert_eq!(lit_sections(&loaded, true), 3 + 2 + 2);
+    }
+
+    #[test]
+    fn a_chunk_that_changed_after_encoding_is_not_current() {
+        let batch = batch_for(Vector2::new(3, -2), 0);
+        let chunk = &batch.chunks[0].chunk;
+        let loaded = DashMap::new();
+        for (x, z) in (2..=4).flat_map(|x| (-3..=-1).map(move |z| (x, z))) {
+            loaded.insert(Vector2::new(x, z), ChunkData::empty_sync(x, z));
+        }
+        loaded.insert(Vector2::new(3, -2), chunk.clone());
+        let encode = || ChunkSender::encode_batch(&batch, &loaded, true).remove(0);
+
+        let first = encode();
+        assert!(first.is_current());
+        assert!(encode().is_current(), "nor does the next player change it");
+        chunk
+            .section
+            .set_block_absolute_y(1, 64, 1, Block::STONE.default_state.id);
+        assert!(!first.is_current());
+
+        // A block in the next chunk changes nothing here, but the light near it was sent.
+        let second = encode();
+        assert!(second.is_current());
+        assert_ne!(chunk.take_light_left_out(1 << 20), 0);
+        assert!(!second.is_current());
+    }
 
     #[test]
     fn bedrock_batch_moves_pending_chunks_to_sent() {

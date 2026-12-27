@@ -23,6 +23,50 @@ impl ChunkLightExt for CLightUpdate {
     }
 }
 
+/// The light of some sections, one bit each from the lowest.
+#[must_use]
+pub fn light_of_sections(chunk: &ChunkData, sections: u64) -> CLightUpdate {
+    let light = chunk
+        .light_engine
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let collect = |layers: &[LightContainer]| {
+        let (mut mask, mut empty_mask, mut arrays) = (0u64, 0u64, Vec::new());
+        for (i, layer) in layers.iter().enumerate() {
+            let bit = 1 << (i + 1); // Bit 0 is the section below the world.
+            match layer {
+                _ if sections >> i & 1 == 0 => {}
+                LightContainer::Empty(0) => empty_mask |= bit,
+                LightContainer::Empty(level) => {
+                    mask |= bit;
+                    arrays.push(vec![*level << 4 | *level; LightContainer::ARRAY_SIZE]);
+                }
+                LightContainer::Full(data) => {
+                    mask |= bit;
+                    arrays.push(data.to_vec());
+                }
+            }
+        }
+        (mask, empty_mask, arrays)
+    };
+    let (sky_light_mask, empty_sky_light_mask, sky_light_arrays) = collect(&light.sky_light);
+    let (block_light_mask, empty_block_light_mask, block_light_arrays) =
+        collect(&light.block_light);
+    CLightUpdate {
+        chunk_x: VarInt(chunk.x),
+        chunk_z: VarInt(chunk.z),
+        light_data: LightData {
+            trust_edges: true,
+            sky_light_mask: BitSet::from_u64(sky_light_mask),
+            block_light_mask: BitSet::from_u64(block_light_mask),
+            empty_sky_light_mask: BitSet::from_u64(empty_sky_light_mask),
+            empty_block_light_mask: BitSet::from_u64(empty_block_light_mask),
+            sky_light_arrays,
+            block_light_arrays,
+        },
+    }
+}
+
 #[expect(clippy::too_many_lines)]
 pub fn light_data_from_chunk(
     chunk: &ChunkData,

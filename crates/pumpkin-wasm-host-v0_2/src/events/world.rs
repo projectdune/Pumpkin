@@ -73,23 +73,27 @@ impl ToFromWasmEvent for ChunkLoad {
                 let world = consume_world(state, &data.target_world);
                 let chunk_data = pumpkin_world::chunk::ChunkData {
                     section: pumpkin_world::chunk::ChunkSections::new(24, -64),
-                    heightmap: std::sync::Mutex::new(
+                    heightmap: pumpkin_world::chunk::tracked::TrackedMutex::new(
                         pumpkin_world::chunk::ChunkHeightmaps::default(),
                     ),
                     x: data.chunk_x,
                     z: data.chunk_z,
                     block_ticks: pumpkin_world::tick::scheduler::ChunkTickScheduler::default(),
                     fluid_ticks: pumpkin_world::tick::scheduler::ChunkTickScheduler::default(),
-                    pending_block_entities: std::sync::Mutex::new(
+                    pending_block_entities: pumpkin_world::chunk::tracked::TrackedMutex::new(
                         std::collections::HashMap::default(),
                     ),
-                    light_engine: std::sync::Mutex::new(pumpkin_world::chunk::ChunkLight::default()),
+                    light_engine: pumpkin_world::chunk::tracked::TrackedMutex::new(
+                        pumpkin_world::chunk::ChunkLight::default(),
+                    ),
                     light_populated: std::sync::atomic::AtomicBool::new(false),
                     status: pumpkin_data::chunk::ChunkStatus::Empty,
                     blending_data: None,
                     dirty: std::sync::atomic::AtomicBool::new(false),
                     inhabited_time: std::sync::atomic::AtomicU64::new(0),
                     custom_data: std::sync::Mutex::new(pumpkin_nbt::compound::NbtCompound::new()),
+                    shared_packet: std::sync::Mutex::default(),
+                    light_left_out: std::sync::atomic::AtomicU64::new(0),
                 };
                 Self {
                     world,
@@ -126,23 +130,27 @@ impl ToFromWasmEvent for ChunkSave {
                 let world = consume_world(state, &data.target_world);
                 let chunk_data = pumpkin_world::chunk::ChunkData {
                     section: pumpkin_world::chunk::ChunkSections::new(24, -64),
-                    heightmap: std::sync::Mutex::new(
+                    heightmap: pumpkin_world::chunk::tracked::TrackedMutex::new(
                         pumpkin_world::chunk::ChunkHeightmaps::default(),
                     ),
                     x: data.chunk_x,
                     z: data.chunk_z,
                     block_ticks: pumpkin_world::tick::scheduler::ChunkTickScheduler::default(),
                     fluid_ticks: pumpkin_world::tick::scheduler::ChunkTickScheduler::default(),
-                    pending_block_entities: std::sync::Mutex::new(
+                    pending_block_entities: pumpkin_world::chunk::tracked::TrackedMutex::new(
                         std::collections::HashMap::default(),
                     ),
-                    light_engine: std::sync::Mutex::new(pumpkin_world::chunk::ChunkLight::default()),
+                    light_engine: pumpkin_world::chunk::tracked::TrackedMutex::new(
+                        pumpkin_world::chunk::ChunkLight::default(),
+                    ),
                     light_populated: std::sync::atomic::AtomicBool::new(false),
                     status: pumpkin_data::chunk::ChunkStatus::Empty,
                     blending_data: None,
                     dirty: std::sync::atomic::AtomicBool::new(false),
                     inhabited_time: std::sync::atomic::AtomicU64::new(0),
                     custom_data: std::sync::Mutex::new(pumpkin_nbt::compound::NbtCompound::new()),
+                    shared_packet: std::sync::Mutex::default(),
+                    light_left_out: std::sync::atomic::AtomicU64::new(0),
                 };
                 Self {
                     world,
@@ -175,23 +183,27 @@ impl ToFromWasmEvent for ChunkSend {
                 let world = consume_world(state, &data.target_world);
                 let chunk_data = pumpkin_world::chunk::ChunkData {
                     section: pumpkin_world::chunk::ChunkSections::new(24, -64),
-                    heightmap: std::sync::Mutex::new(
+                    heightmap: pumpkin_world::chunk::tracked::TrackedMutex::new(
                         pumpkin_world::chunk::ChunkHeightmaps::default(),
                     ),
                     x: data.chunk_x,
                     z: data.chunk_z,
                     block_ticks: pumpkin_world::tick::scheduler::ChunkTickScheduler::default(),
                     fluid_ticks: pumpkin_world::tick::scheduler::ChunkTickScheduler::default(),
-                    pending_block_entities: std::sync::Mutex::new(
+                    pending_block_entities: pumpkin_world::chunk::tracked::TrackedMutex::new(
                         std::collections::HashMap::default(),
                     ),
-                    light_engine: std::sync::Mutex::new(pumpkin_world::chunk::ChunkLight::default()),
+                    light_engine: pumpkin_world::chunk::tracked::TrackedMutex::new(
+                        pumpkin_world::chunk::ChunkLight::default(),
+                    ),
                     light_populated: std::sync::atomic::AtomicBool::new(false),
                     status: pumpkin_data::chunk::ChunkStatus::Empty,
                     blending_data: None,
                     dirty: std::sync::atomic::AtomicBool::new(false),
                     inhabited_time: std::sync::atomic::AtomicU64::new(0),
                     custom_data: std::sync::Mutex::new(pumpkin_nbt::compound::NbtCompound::new()),
+                    shared_packet: std::sync::Mutex::default(),
+                    light_left_out: std::sync::atomic::AtomicU64::new(0),
                 };
                 Self {
                     world,
