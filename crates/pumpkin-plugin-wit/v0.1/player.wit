@@ -890,6 +890,13 @@ interface player {
         update-tab-entry-name: func (id: uuid, display-name: option<text-component>);
         /// Removes an entry added with `add-tab-entry`.
         remove-tab-entry: func (id: uuid);
+        /// Removes several entries added with `add-tab-entry` or `add-tab-fillers`, in one packet.
+        remove-tab-entries: func (ids: list<uuid>);
+        /// Lists rows that are no players at the end of this player's tab list, in one packet. They
+        /// all have this profile name (which the client may suggest in chat, unless it is empty) and
+        /// show none. `textures` is the skin property (value, optional signature); a latency below 0
+        /// shows as unknown.
+        add-tab-fillers: func (ids: list<uuid>, name: string, textures: option<tuple<string, option<string>>>, latency: s32);
         /// Gets the text shown above the player's head in place of their name.
         get-name-tag: func () -> option<text-component>;
         /// Sets the text shown above the player's head in place of their name, in any colour.

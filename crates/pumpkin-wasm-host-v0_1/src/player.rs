@@ -1453,6 +1453,36 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
         Ok(())
     }
 
+    fn remove_tab_entries(
+        &mut self,
+        player: Resource<Player>,
+        ids: Vec<pumpkin::plugin::uuid::Uuid>,
+    ) -> wasmtime::Result<()> {
+        let ids: Vec<_> = ids
+            .iter()
+            .map(|id| uuid::Uuid::from_u64_pair(id.high, id.low))
+            .collect();
+        self.get(&player)?.remove_tab_entries(&ids);
+        Ok(())
+    }
+
+    fn add_tab_fillers(
+        &mut self,
+        player: Resource<Player>,
+        ids: Vec<pumpkin::plugin::uuid::Uuid>,
+        name: String,
+        textures: Option<(String, Option<String>)>,
+        latency: i32,
+    ) -> wasmtime::Result<()> {
+        let ids: Vec<_> = ids
+            .iter()
+            .map(|id| uuid::Uuid::from_u64_pair(id.high, id.low))
+            .collect();
+        self.get(&player)?
+            .add_tab_fillers(&ids, &name, textures, latency);
+        Ok(())
+    }
+
     fn get_name_tag(
         &mut self,
         player: Resource<Player>,
