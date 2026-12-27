@@ -23,7 +23,7 @@ use pumpkin_data::dimension::Dimension;
 use pumpkin_data::{Block, BlockStateId, block_properties::has_random_ticks, fluid::Fluid};
 use pumpkin_util::math::{position::BlockPos, vector2::Vector2};
 use pumpkin_util::world_seed::Seed;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxBuildHasher, FxHashSet};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use std::{
@@ -78,7 +78,7 @@ pub struct Level {
 
     // Chunks that are paired with chunk watchers. When a chunk is no longer watched, it is removed
     // from the loaded chunks map and sent to the underlying ChunkIO
-    pub loaded_chunks: Arc<DashMap<Vector2<i32>, SyncChunk>>,
+    pub loaded_chunks: Arc<LoadedChunks>,
     pub(crate) loaded_chunk_changes: Arc<SegQueue<LoadedChunkChange>>,
     loaded_entity_chunks: Arc<DashMap<Vector2<i32>, SyncEntityChunk>>,
     pub chunks_with_scheduled_ticks: Arc<dashmap::DashSet<Vector2<i32>>>,
@@ -116,6 +116,10 @@ pub struct Level {
     pub thread_tracker: Mutex<Vec<thread::JoinHandle<()>>>,
     pub chunk_listener: Arc<ChunkListener>,
 }
+
+/// The chunks of a level by position. Looked up many thousand times a tick, so not with the
+/// standard hash, which is made for keys an attacker can choose.
+pub type LoadedChunks = DashMap<Vector2<i32>, SyncChunk, FxBuildHasher>;
 
 pub struct TickData {
     pub block_ticks: Vec<OrderedTick<&'static Block>>,
@@ -298,7 +302,7 @@ impl Level {
             chunk_saver,
             entity_saver,
             schedule_tick_counts: AtomicU64::new(0),
-            loaded_chunks: Arc::new(DashMap::new()),
+            loaded_chunks: Arc::default(),
             loaded_chunk_changes: Arc::new(SegQueue::new()),
             loaded_entity_chunks: Arc::new(DashMap::new()),
             chunks_with_scheduled_ticks: Arc::new(dashmap::DashSet::new()),
@@ -560,11 +564,12 @@ impl Level {
         let mut ticks = TickData {
             block_ticks: Vec::new(),
             fluid_ticks: Vec::new(),
-            random_ticks: Vec::with_capacity(active_chunks.len() * 3),
+            random_ticks: Vec::new(),
         };
 
-        // 1. Process active chunks (random ticks, block entities)
-        for pos in active_chunks {
+        // 1. Process active chunks (random ticks), unless the game rule turned them off
+        let randomly_ticked = (samples_per_section > 0).then_some(active_chunks);
+        for pos in randomly_ticked.into_iter().flatten() {
             if let Some(chunk) = self.loaded_chunks.get(pos) {
                 let chunk = chunk.value();
                 let chunk_x_base = chunk.x * 16;
