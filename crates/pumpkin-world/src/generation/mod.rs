@@ -4,6 +4,7 @@ mod biome;
 pub mod blender;
 pub mod block_predicate;
 pub mod block_state_provider;
+pub mod built_chunk;
 pub mod carver;
 pub mod feature;
 mod feature_order;
