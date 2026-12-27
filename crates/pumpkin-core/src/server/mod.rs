@@ -436,6 +436,11 @@ impl Server {
             );
             let config = Arc::new(server.advanced_config.world.clone());
             let level = into_level(dim.clone(), &config, world_path.clone(), seed);
+            // Not for a world a plugin makes later: that search takes every core for a while, and
+            // such a world often gets a generator of its own. It then starts at the first use.
+            if let Some(cache) = level.world_gen.load().global_structure_cache() {
+                cache.ensure_strongholds_generated();
+            }
             let world = Arc::new(World::load(
                 level.clone(),
                 server.level_info.clone(),
