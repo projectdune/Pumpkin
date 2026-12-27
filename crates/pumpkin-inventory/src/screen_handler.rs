@@ -546,9 +546,12 @@ pub trait ScreenHandler: Send + Sync {
     /// Updates the tracked state of a slot.
     fn update_tracked_slot(&mut self, slot: usize, stack: ItemStack) {
         let behaviour = self.get_behaviour_mut();
-        let other_stack = &behaviour.tracked_stacks[slot];
-        if !other_stack.are_equal(&stack) {
-            behaviour.tracked_stacks[slot] = stack.clone();
+        let other_stack = &mut behaviour.tracked_stacks[slot];
+        if other_stack.are_equal(&stack) {
+            // Equal, but maybe not the same object: the next comparison is then a cheap one.
+            other_stack.patch = stack.patch;
+        } else {
+            *other_stack = stack.clone();
 
             for listener in &behaviour.listeners {
                 listener.on_slot_update(behaviour, slot as u8, stack.clone());

@@ -125,7 +125,7 @@ impl<S: crate::source::CommandSource> ArgumentType<S> for ItemStackArgumentType 
         let mut stack = ItemStack::new(1, item);
 
         if reader.peek() == Some('[') {
-            stack.patch = read_components(reader)?;
+            stack.patch = read_components(reader)?.into();
         }
 
         Ok(stack)
