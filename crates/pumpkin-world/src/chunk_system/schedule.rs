@@ -12,7 +12,6 @@ use crate::chunk::io::Dirtiable;
 use crate::generation::generator::WorldGenerator;
 use crate::level::{Level, LoadedChunkChange, LoadedChunks, SyncChunk};
 use pumpkin_config::lighting::LightingEngineConfig;
-use pumpkin_util::math::vector2::Vector2;
 use slotmap::Key;
 use std::cmp::{Ordering, max};
 use std::collections::BinaryHeap;
