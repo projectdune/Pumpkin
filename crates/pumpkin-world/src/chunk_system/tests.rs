@@ -3,7 +3,6 @@ use crate::chunk_system::dag::Node;
 use crate::chunk_system::dag::NodeKey;
 use slotmap::Key;
 use std::collections::BinaryHeap;
-use std::collections::HashMap;
 
 #[test]
 fn ensure_dependency_chain_builds_multistage_chain() {
@@ -309,7 +308,7 @@ fn cancellation_path_decrements_in_degree() {
     graph.add_edge(occupy_key, waiting_task_key);
 
     // Set up the chunk map to simulate an in-flight task
-    let mut chunk_map = HashMap::new();
+    let mut chunk_map = HashMapType::default();
     let mut holder = ChunkHolder {
         current_stage: StagedChunkEnum::Empty,
         target_stage: StagedChunkEnum::Surface,
@@ -420,7 +419,7 @@ fn dag_prune_edge_chain_removes_dead_target_edges() {
 #[test]
 fn cancelled_out_of_range_task_clears_holder_task_slot() {
     let mut graph = DAG::default();
-    let mut chunk_map = HashMap::new();
+    let mut chunk_map = HashMapType::default();
     let pos = ChunkPos::new(0, 0);
 
     let stage = StagedChunkEnum::Biomes;
@@ -464,7 +463,7 @@ fn cancelled_out_of_range_task_clears_holder_task_slot() {
 #[test]
 fn features_task_waits_for_higher_priority_overlapping_features_neighbor() {
     let mut graph = DAG::default();
-    let mut chunk_map = HashMap::new();
+    let mut chunk_map = HashMapType::default();
 
     let earlier_pos = ChunkPos::new(-1, -1);
     let later_pos = ChunkPos::new(0, 0);

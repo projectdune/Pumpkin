@@ -16,7 +16,7 @@ use pumpkin_config::lighting::LightingEngineConfig;
 use pumpkin_util::math::vector2::Vector2;
 use slotmap::Key;
 use std::cmp::{Ordering, max};
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 use std::mem::swap;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -66,6 +66,9 @@ fn spawn_generation(
         }
     });
 }
+/// How far from a returned chunk a parked task can be to become ready: a task brings back the
+/// chunks around its own (1), and features wait for chunks up to 2 away.
+const WAITING_TASK_REACH: i32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct TaskPriority {
@@ -109,8 +112,10 @@ pub struct GenerationSchedule {
 
     public_chunk_map: Arc<DashMap<Vector2<i32>, SyncChunk>>,
     loaded_chunk_changes: Arc<crossbeam::queue::SegQueue<LoadedChunkChange>>,
-    chunk_map: HashMap<ChunkPos, ChunkHolder>,
+    chunk_map: HashMapType<ChunkPos, ChunkHolder>,
     unload_chunks: HashSetType<ChunkPos>,
+    /// Levels or chunks changed since the last periodic `garbage_collect_dependencies`.
+    changed: bool,
 
     /// Tasks that are graph-ready (`in_degree` == 0) but cannot yet run because
     /// one or more of their required neighbor chunks haven't been delivered yet.
@@ -199,6 +204,7 @@ impl GenerationSchedule {
                     public_chunk_map: level_sched.loaded_chunks.clone(),
                     loaded_chunk_changes: level_sched.loaded_chunk_changes.clone(),
                     unload_chunks: HashSetType::default(),
+                    changed: false,
                     waiting_for_chunks: HashSetType::default(),
                     io_lock,
                     running_task_count: 0,
@@ -209,7 +215,7 @@ impl GenerationSchedule {
                     io_write: send_write_io,
                     send_chunk,
                     listener,
-                    chunk_map: HashMap::default(),
+                    chunk_map: HashMapType::default(),
                     lighting_config,
                     last_unload: std::time::Instant::now(),
                 };
@@ -334,7 +340,7 @@ impl GenerationSchedule {
     pub(crate) fn restore_ready_tasks(
         graph: &mut DAG,
         queue: &mut BinaryHeap<TaskHeapNode>,
-        chunk_map: &HashMap<ChunkPos, ChunkHolder>,
+        chunk_map: &HashMapType<ChunkPos, ChunkHolder>,
         last_level: &ChunkLevel,
         last_high_priority: &[ChunkPos],
         waiting_for_chunks: &HashSetType<NodeKey>,
@@ -544,7 +550,7 @@ impl GenerationSchedule {
     }
 
     pub(crate) fn is_features_order_ready(
-        chunk_map: &HashMap<ChunkPos, ChunkHolder>,
+        chunk_map: &HashMapType<ChunkPos, ChunkHolder>,
         pos: ChunkPos,
     ) -> bool {
         for dx in -2..=2 {
@@ -588,16 +594,32 @@ impl GenerationSchedule {
 
     /// Check if any tasks parked in `waiting_for_chunks` now have all their neighbor
     /// chunk data available, and re-queue them if so.
-    /// Must be called after every `receive_chunk` call.
     fn check_waiting_tasks(&mut self) {
-        if self.waiting_for_chunks.is_empty() {
-            return;
-        }
+        self.recheck_waiting_tasks(self.waiting_for_chunks.iter().copied().collect());
+    }
 
+    /// `check_waiting_tasks` after a chunk came back: only tasks around it can be ready now.
+    /// Looking at all of them for every chunk made a loading world cost the square of its size.
+    fn check_waiting_tasks_near(&mut self, pos: ChunkPos) {
+        let near = |key: &NodeKey| {
+            self.graph.nodes.get(*key).is_none_or(|node| {
+                (node.pos.x - pos.x).abs() <= WAITING_TASK_REACH
+                    && (node.pos.y - pos.y).abs() <= WAITING_TASK_REACH
+            })
+        };
+        let waiting = self
+            .waiting_for_chunks
+            .iter()
+            .copied()
+            .filter(near)
+            .collect();
+        self.recheck_waiting_tasks(waiting);
+    }
+
+    fn recheck_waiting_tasks(&mut self, waiting_keys: Vec<NodeKey>) {
         let mut now_ready: Vec<NodeKey> = Vec::new();
         let mut stale: Vec<NodeKey> = Vec::new();
 
-        let waiting_keys: Vec<NodeKey> = self.waiting_for_chunks.iter().copied().collect();
         for node_key in waiting_keys {
             let Some(node) = self.graph.nodes.get(node_key) else {
                 self.waiting_for_chunks.remove(&node_key);
@@ -648,6 +670,7 @@ impl GenerationSchedule {
         if new_data.0.is_none() && new_data.1.is_none() {
             return false;
         }
+        self.changed = true;
         if let Some(high_priority) = new_data.1 {
             self.last_high_priority = high_priority;
             self.queue_dirty = true;
@@ -1129,6 +1152,7 @@ impl GenerationSchedule {
 
     #[expect(clippy::too_many_lines)]
     fn receive_chunk(&mut self, pos: ChunkPos, data: RecvChunk) {
+        self.changed = true;
         match data {
             RecvChunk::IO(chunk) => {
                 let mut holder = self.chunk_map.remove(&pos).expect("holder exists");
@@ -1179,7 +1203,7 @@ impl GenerationSchedule {
                 self.chunk_map.insert(pos, holder);
 
                 // A new chunk arrived — unblock any waiting generation tasks
-                self.check_waiting_tasks();
+                self.check_waiting_tasks_near(pos);
             }
             RecvChunk::Generation(data) => {
                 let mut dx = 0;
@@ -1292,7 +1316,7 @@ impl GenerationSchedule {
                 }
 
                 // Neighbor chunks returned to holders — unblock waiting tasks
-                self.check_waiting_tasks();
+                self.check_waiting_tasks_near(pos);
             }
             RecvChunk::GenerationFailure {
                 pos: fail_pos,
@@ -1399,7 +1423,10 @@ impl GenerationSchedule {
             // This must run even when the queue is empty: `garbage_collect_dependencies`
             // is what puts stale dependency holders into the queue in the first place.
             if self.last_unload.elapsed() >= std::time::Duration::from_secs(1) {
-                self.garbage_collect_dependencies();
+                // It looks at every chunk of the world: not worth it when nothing happened.
+                if std::mem::take(&mut self.changed) || !self.unload_chunks.is_empty() {
+                    self.garbage_collect_dependencies();
+                }
                 self.process_unload_queue();
                 self.check_waiting_tasks();
                 self.last_unload = std::time::Instant::now();
@@ -1545,13 +1572,9 @@ impl GenerationSchedule {
                                 n.in_queue = false;
                                 n.in_flight = false;
                             }
+                            // Its chunks can only arrive through `receive_chunk`, which looks at the
+                            // parked tasks around them.
                             self.waiting_for_chunks.insert(task.1);
-                            // Close the TOCTOU window: the chunk we're waiting for may
-                            // have arrived in the recv_chunk drain that happened earlier
-                            // in this same loop iteration, before this task was parked.
-                            // If so, check_waiting_tasks() will immediately re-queue it
-                            // so it isn't stranded with running_task_count==0.
-                            self.check_waiting_tasks();
                             continue;
                         }
 
