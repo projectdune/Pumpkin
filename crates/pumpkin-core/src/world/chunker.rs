@@ -45,17 +45,19 @@ pub fn update_position(player: &Arc<Player>) {
     let new_chunk_center = entity.chunk_pos.load();
     let old_cylindrical = player.watched_section.load();
 
-    // Vanilla `ChunkMap.move` -> re-pair on every move, not only on a view change.
+    let view_distance = get_view_distance(player);
+    let new_cylindrical = Cylindrical::new(new_chunk_center, view_distance);
+
+    // Vanilla `ChunkMap.move` -> re-pair on moves, not only on a view change.
     let world = player.world();
-    world.entity_tracker.update_player_position(player, &world);
+    world
+        .entity_tracker
+        .update_player_position(player, &world, old_cylindrical != new_cylindrical);
 
     // This does break when a new player spawns
     // if old_cylindrical.center == new_chunk_center {
     //     return;
     // }
-
-    let view_distance = get_view_distance(player);
-    let new_cylindrical = Cylindrical::new(new_chunk_center, view_distance);
 
     if old_cylindrical == new_cylindrical {
         return;
