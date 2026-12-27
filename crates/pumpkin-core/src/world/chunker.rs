@@ -140,6 +140,8 @@ pub fn update_position(player: &Arc<Player>) {
             .chunk_sender
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Before the first of the new chunks can go out: changes to it have to follow it.
+        player.watched_section.store(new_cylindrical);
         for pos in &unloading_chunks {
             sender.unload_chunk(&player.client, *pos);
         }
@@ -147,7 +149,6 @@ pub fn update_position(player: &Arc<Player>) {
             sender.enqueue_chunk(*pos);
         }
     }
-    player.watched_section.store(new_cylindrical);
 
     // Make sure the watched section and the chunk watcher updates are async atomic. We want to
     // ensure what we unload when the player disconnects is correct.

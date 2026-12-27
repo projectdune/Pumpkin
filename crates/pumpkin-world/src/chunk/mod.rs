@@ -664,6 +664,15 @@ impl ChunkData {
             .fetch_or(sections, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Whether the light of all these sections still waits for `take_light_left_out`.
+    #[must_use]
+    pub fn is_light_left_out(&self, sections: u64) -> bool {
+        let left_out = self
+            .light_left_out
+            .load(std::sync::atomic::Ordering::SeqCst);
+        left_out & sections == sections
+    }
+
     /// Which of these sections were sent without light. Their light has to be sent now.
     pub fn take_light_left_out(&self, sections: u64) -> u64 {
         use std::sync::atomic::Ordering::SeqCst;

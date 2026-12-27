@@ -46,6 +46,18 @@ pub struct PreparedBatch {
 pub struct EncodedChunk {
     pub position: Vector2<i32>,
     pub payload: Bytes,
+    chunk: SyncChunk,
+    /// The chunk's `packet_revision` from before the payload was built.
+    revision: u64,
+    light_left_out: u64,
+}
+
+impl EncodedChunk {
+    /// Whether the chunk is still as in the payload, and the light missing there still to be sent.
+    fn is_current(&self) -> bool {
+        self.chunk.packet_revision() == self.revision
+            && self.chunk.is_light_left_out(self.light_left_out)
+    }
 }
 
 #[derive(Debug)]
@@ -273,12 +285,12 @@ impl ChunkSender {
             .par_iter()
             .filter_map(|candidate| {
                 let chunk = &candidate.chunk;
+                let revision = chunk.packet_revision();
                 let light_left_out = leave_out_light(chunk, loaded);
                 let shared = share.then(|| chunk.shared_packet(light_left_out)).flatten();
                 let payload = if let Some(packet) = shared {
                     packet
                 } else {
-                    let revision = chunk.packet_revision();
                     let packet = encode_chunk(chunk, light_left_out)?;
                     if share {
                         chunk.share_packet(revision, light_left_out, packet.clone());
@@ -288,6 +300,9 @@ impl ChunkSender {
                 Some(EncodedChunk {
                     position: candidate.position,
                     payload,
+                    chunk: chunk.clone(),
+                    revision,
+                    light_left_out,
                 })
             })
             .collect()
@@ -320,7 +335,12 @@ impl ChunkSender {
 
             client.try_enqueue_packet(chunk.payload.clone());
 
-            self.pending_chunks.remove(&chunk.position);
+            // What changed since the payload was built may have been sent already, to a client
+            // that didn't have the chunk yet: it gets the chunk once more. Later changes follow
+            // the packet above, so this has to come after it.
+            if chunk.is_current() {
+                self.pending_chunks.remove(&chunk.position);
+            }
             self.sent_chunks.insert(chunk.position);
             dispatched_positions.push(chunk.position);
         }
@@ -508,6 +528,32 @@ mod tests {
         near.section
             .set_block_absolute_y(0, 319, 0, Block::STONE.default_state.id);
         assert_eq!(lit_sections(&loaded, true), 3 + 2 + 2);
+    }
+
+    #[test]
+    fn a_chunk_that_changed_after_encoding_is_not_current() {
+        let batch = batch_for(Vector2::new(3, -2), 0);
+        let chunk = &batch.chunks[0].chunk;
+        let loaded = DashMap::new();
+        for (x, z) in (2..=4).flat_map(|x| (-3..=-1).map(move |z| (x, z))) {
+            loaded.insert(Vector2::new(x, z), ChunkData::empty_sync(x, z));
+        }
+        loaded.insert(Vector2::new(3, -2), chunk.clone());
+        let encode = || ChunkSender::encode_batch(&batch, &loaded, true).remove(0);
+
+        let first = encode();
+        assert!(first.is_current());
+        assert!(encode().is_current(), "nor does the next player change it");
+        chunk
+            .section
+            .set_block_absolute_y(1, 64, 1, Block::STONE.default_state.id);
+        assert!(!first.is_current());
+
+        // A block in the next chunk changes nothing here, but the light near it was sent.
+        let second = encode();
+        assert!(second.is_current());
+        assert_ne!(chunk.take_light_left_out(1 << 20), 0);
+        assert!(!second.is_current());
     }
 
     #[test]
