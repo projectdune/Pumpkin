@@ -8,7 +8,11 @@ use pumpkin_data::recipes::{
 use pumpkin_macros::java_packet;
 use pumpkin_util::version::JavaMinecraftVersion;
 use std::borrow::Cow;
-use std::{collections::HashMap, io::Write};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::{
+    collections::{BTreeMap, HashMap},
+    io::Write,
+};
 
 use crate::codec::item_stack_seralizer::ItemStackTemplateSerializer;
 use crate::{ClientPacket, VarInt, WritingError, ser::NetworkWriteExt};
@@ -476,15 +480,43 @@ fn write_entry(
     Ok(false)
 }
 
-#[allow(clippy::too_many_lines)]
 impl ClientPacket for CRecipeBookAdd<'_> {
+    /// Without recipes of a datapack the packet is the same for every player who joins, and making
+    /// it takes much longer than sending it, so it is made once.
     fn write_packet_data(
         &self,
-        write: impl Write,
+        mut write: impl Write,
         version: &JavaMinecraftVersion,
     ) -> Result<(), WritingError> {
-        let mut write = write;
+        type Written = BTreeMap<(bool, JavaMinecraftVersion), Arc<[u8]>>;
+        static WRITTEN: LazyLock<Mutex<Written>> = LazyLock::new(Mutex::default);
 
+        if !self.dynamic_recipes.is_empty() {
+            return self.write_recipes(write, version);
+        }
+        let key = (self.replace, *version);
+        let written = || WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = written().get(&key).cloned();
+        let bytes = if let Some(bytes) = known {
+            bytes
+        } else {
+            let mut bytes = Vec::new();
+            self.write_recipes(&mut bytes, version)?;
+            let bytes: Arc<[u8]> = bytes.into();
+            written().insert(key, bytes.clone());
+            bytes
+        };
+        write.write_slice(&bytes)
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+impl CRecipeBookAdd<'_> {
+    fn write_recipes(
+        &self,
+        mut write: impl Write,
+        version: &JavaMinecraftVersion,
+    ) -> Result<(), WritingError> {
         // Station items (these IDs are stable across all versions we support)
         let crafting_table = Item::from_registry_key("crafting_table")
             .ok_or_else(|| WritingError::Message("crafting_table item must exist".into()))?;
@@ -976,6 +1008,24 @@ mod tests {
         let packet = CRecipeBookAdd::new(true, &[]);
         for version in [JavaMinecraftVersion::V_1_21_2, JavaMinecraftVersion::V_26_3] {
             packet.write_packet_data(Vec::new(), &version).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_packet_made_before_is_the_same_as_a_new_one() {
+        for (replace, version) in [
+            (true, JavaMinecraftVersion::V_26_3),
+            (false, JavaMinecraftVersion::V_26_3),
+            (true, JavaMinecraftVersion::V_1_21_2),
+        ] {
+            let packet = CRecipeBookAdd::new(replace, &[]);
+            let mut new = Vec::new();
+            packet.write_recipes(&mut new, &version).unwrap();
+            for _ in 0..2 {
+                let mut sent = Vec::new();
+                packet.write_packet_data(&mut sent, &version).unwrap();
+                assert!(sent == new);
+            }
         }
     }
 }
