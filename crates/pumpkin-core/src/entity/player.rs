@@ -7216,6 +7216,9 @@ impl EntityBase for Player {
             let pitch = pitch.unwrap_or_else(|| self.living_entity.entity.pitch.load());
             self.request_teleport(position, yaw, pitch);
             let entity = self.get_entity();
+            if let Some(tracked) = world.entity_tracker.get_tracked_entity(entity.entity_id) {
+                tracked.resync_viewers();
+            }
             let chunk_pos = entity.chunk_pos.load();
             entity.world.load().broadcast_to_chunk_except(
                 chunk_pos,
