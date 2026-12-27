@@ -2130,7 +2130,10 @@ impl World {
             let near = u32::try_from(index).map_or(0, |i| (0b111u64 << i) >> 1);
             let sections = chunk.take_light_left_out(near);
             if sections != 0 {
+                // Also before: unlike a block change, this doesn't count as one by itself.
+                chunk.changes_sent();
                 self.broadcast_to_chunk(pos, &light_of_sections(&chunk, sections));
+                chunk.changes_sent();
             }
         }
     }
@@ -2262,6 +2265,9 @@ impl World {
                     }
                 }
             }
+
+            self.level
+                .read_chunk_sync(&chunk_pos, |chunk| chunk.changes_sent());
 
             let mut bedrock_water_packets = Vec::new();
             for (block_pos, block_state_id) in &updates {

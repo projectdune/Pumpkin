@@ -656,6 +656,12 @@ impl ChunkData {
             + self.light_engine.changes()
     }
 
+    /// Changes were announced to the players who had the chunk in view. A player it left the view of
+    /// just before that may have missed them, so the packet counts as changed once more.
+    pub fn changes_sent(&self) {
+        self.section.block_sections.touch();
+    }
+
     /// The sections without a block, one bit each from the lowest.
     #[must_use]
     pub fn air_sections(&self) -> u64 {

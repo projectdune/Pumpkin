@@ -55,6 +55,11 @@ impl<T> TrackedRwLock<T> {
         track(self.value.write(), &self.changes)
     }
 
+    /// Counts a change without one.
+    pub fn touch(&self) {
+        self.changes.fetch_add(1, Ordering::Release);
+    }
+
     #[must_use]
     pub fn changes(&self) -> u64 {
         self.changes.load(Ordering::Acquire)

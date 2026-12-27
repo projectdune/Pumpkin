@@ -406,6 +406,9 @@ pub enum SpamType {
 
 /// Center chunk and levels of the view and simulation tickets a player holds.
 pub type HeldChunkTickets = (Vector2<i32>, Option<i8>, Option<i8>);
+/// The view tickets of the last centers a player left, oldest first: a player who walks back finds
+/// the chunks still loaded.
+pub type LeftChunkTickets = std::collections::VecDeque<(Vector2<i32>, i8)>;
 
 #[repr(C)]
 pub struct Player {
@@ -514,6 +517,7 @@ pub struct Player {
     pub chunk_sender: Mutex<crate::net::ChunkSender>,
     pub chunk_listener: Mutex<Receiver<(Vector2<i32>, Weak<ChunkData>)>>,
     pub held_chunk_tickets: Mutex<Option<HeldChunkTickets>>,
+    pub left_chunk_tickets: Mutex<LeftChunkTickets>,
     pub chunk_send_epoch: AtomicU32,
     pub has_played_before: AtomicBool,
     root_vehicle_uuid: AtomicCell<Option<Uuid>>,
@@ -810,6 +814,7 @@ impl Player {
             chunk_sender: Mutex::new(crate::net::ChunkSender::new()),
             chunk_listener: Mutex::new(world.level.chunk_listener.add_global_chunk_listener()),
             held_chunk_tickets: Mutex::new(None),
+            left_chunk_tickets: Mutex::default(),
             chunk_send_epoch: AtomicU32::new(0),
             last_sent_xp: AtomicI32::new(-1),
             last_sent_health: AtomicI32::new(-1),
@@ -1234,7 +1239,7 @@ impl Player {
     }
 
     /// Pairs tracked entities in chunks that were just queued for a player.
-    fn pair_entities_in_chunks(
+    pub(crate) fn pair_entities_in_chunks(
         &self,
         world: &crate::world::World,
         chunks: &[pumpkin_util::math::vector2::Vector2<i32>],
@@ -1463,6 +1468,15 @@ impl Player {
             if let Some(sim) = sim_level {
                 lock.remove_ticket(center, sim);
             }
+        }
+        let left = std::mem::take(
+            &mut *self
+                .left_chunk_tickets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for (center, view) in left {
+            lock.remove_ticket(center, view);
         }
         lock.send_change();
         level.should_unload.store(true, Ordering::Relaxed);
