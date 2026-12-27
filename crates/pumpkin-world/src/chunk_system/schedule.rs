@@ -9,19 +9,66 @@ use super::{
     LevelChannel,
 };
 use crate::chunk::io::Dirtiable;
+use crate::generation::generator::WorldGenerator;
 use crate::level::{Level, LoadedChunkChange, SyncChunk};
 use dashmap::DashMap;
 use pumpkin_config::lighting::LightingEngineConfig;
 use pumpkin_util::math::vector2::Vector2;
 use slotmap::Key;
 use std::cmp::{Ordering, max};
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 use std::mem::swap;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::Duration;
 use tracing::{debug, error, info, trace, warn};
+
+/// How many threads each of the two pools below has.
+fn generation_threads() -> usize {
+    let cpus = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    (cpus / 2).clamp(2, 16)
+}
+
+/// The threads that generate chunks, shared by every world. A server with one world per player
+/// would otherwise have more generation threads than all its other threads together, and more
+/// of them running at once than it has cores.
+///
+/// Worlds with a plugin's generator (`custom`) have a pool of their own: their threads wait
+/// while the plugin is busy, and what keeps it busy may be waiting for a chunk of another world.
+fn generation_pool(custom: bool) -> &'static rayon::ThreadPool {
+    fn build(name: &'static str) -> rayon::ThreadPool {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(generation_threads())
+            .thread_name(move |i| format!("{name}-{i}"))
+            .build()
+            .expect("Failed to build Chunk Generation ThreadPool")
+    }
+    static SERVER: LazyLock<rayon::ThreadPool> = LazyLock::new(|| build("ChunkGen"));
+    static PLUGINS: LazyLock<rayon::ThreadPool> = LazyLock::new(|| build("PluginChunkGen"));
+    if custom { &PLUGINS } else { &SERVER }
+}
+
+/// Runs `job` on the pool for the generator that `current` returns, and passes it that generator.
+fn spawn_generation(
+    current: impl Fn() -> Arc<WorldGenerator> + Send + 'static,
+    job: impl FnOnce(&WorldGenerator) + Send + 'static,
+) {
+    let is_custom = |generator: &WorldGenerator| matches!(generator, WorldGenerator::Custom(_));
+    let custom = is_custom(&current());
+    generation_pool(custom).spawn(move || {
+        let generator = current();
+        if !custom && is_custom(&generator) {
+            // The world got its plugin's generator while the job was waiting for a thread.
+            generation_pool(true).spawn(move || job(&generator));
+        } else {
+            job(&generator);
+        }
+    });
+}
+/// How far from a returned chunk a parked task can be to become ready: a task brings back the
+/// chunks around its own (1), and features wait for chunks up to 2 away.
+const WAITING_TASK_REACH: i32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct TaskPriority {
@@ -65,8 +112,10 @@ pub struct GenerationSchedule {
 
     public_chunk_map: Arc<DashMap<Vector2<i32>, SyncChunk>>,
     loaded_chunk_changes: Arc<crossbeam::queue::SegQueue<LoadedChunkChange>>,
-    chunk_map: HashMap<ChunkPos, ChunkHolder>,
+    chunk_map: HashMapType<ChunkPos, ChunkHolder>,
     unload_chunks: HashSetType<ChunkPos>,
+    /// Levels or chunks changed since the last periodic `garbage_collect_dependencies`.
+    changed: bool,
 
     /// Tasks that are graph-ready (`in_degree` == 0) but cannot yet run because
     /// one or more of their required neighbor chunks haven't been delivered yet.
@@ -84,7 +133,6 @@ pub struct GenerationSchedule {
     listener: Arc<ChunkListener>,
     lighting_config: LightingEngineConfig,
     last_unload: std::time::Instant,
-    generation_pool: Arc<rayon::ThreadPool>,
 }
 
 impl GenerationSchedule {
@@ -140,16 +188,7 @@ impl GenerationSchedule {
             io_lock.clone(),
         ));
 
-        let cpus = thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        let gen_threads = (cpus / 2).clamp(2, 16);
-        let generation_pool = Arc::new(
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(gen_threads)
-                .thread_name(|i| format!("ChunkGen-{i}"))
-                .build()
-                .expect("Failed to build Chunk Generation ThreadPool"),
-        );
-        let max_in_flight = (gen_threads * 2) as u16;
+        let max_in_flight = (generation_threads() * 2) as u16;
 
         let level_sched = level;
         let lighting_config = level_sched.lighting_config;
@@ -165,6 +204,7 @@ impl GenerationSchedule {
                     public_chunk_map: level_sched.loaded_chunks.clone(),
                     loaded_chunk_changes: level_sched.loaded_chunk_changes.clone(),
                     unload_chunks: HashSetType::default(),
+                    changed: false,
                     waiting_for_chunks: HashSetType::default(),
                     io_lock,
                     running_task_count: 0,
@@ -175,10 +215,9 @@ impl GenerationSchedule {
                     io_write: send_write_io,
                     send_chunk,
                     listener,
-                    chunk_map: HashMap::default(),
+                    chunk_map: HashMapType::default(),
                     lighting_config,
                     last_unload: std::time::Instant::now(),
-                    generation_pool,
                 };
                 scheduler.work(&level_sched);
             })
@@ -301,7 +340,7 @@ impl GenerationSchedule {
     pub(crate) fn restore_ready_tasks(
         graph: &mut DAG,
         queue: &mut BinaryHeap<TaskHeapNode>,
-        chunk_map: &HashMap<ChunkPos, ChunkHolder>,
+        chunk_map: &HashMapType<ChunkPos, ChunkHolder>,
         last_level: &ChunkLevel,
         last_high_priority: &[ChunkPos],
         waiting_for_chunks: &HashSetType<NodeKey>,
@@ -511,7 +550,7 @@ impl GenerationSchedule {
     }
 
     pub(crate) fn is_features_order_ready(
-        chunk_map: &HashMap<ChunkPos, ChunkHolder>,
+        chunk_map: &HashMapType<ChunkPos, ChunkHolder>,
         pos: ChunkPos,
     ) -> bool {
         for dx in -2..=2 {
@@ -555,16 +594,32 @@ impl GenerationSchedule {
 
     /// Check if any tasks parked in `waiting_for_chunks` now have all their neighbor
     /// chunk data available, and re-queue them if so.
-    /// Must be called after every `receive_chunk` call.
     fn check_waiting_tasks(&mut self) {
-        if self.waiting_for_chunks.is_empty() {
-            return;
-        }
+        self.recheck_waiting_tasks(self.waiting_for_chunks.iter().copied().collect());
+    }
 
+    /// `check_waiting_tasks` after a chunk came back: only tasks around it can be ready now.
+    /// Looking at all of them for every chunk made a loading world cost the square of its size.
+    fn check_waiting_tasks_near(&mut self, pos: ChunkPos) {
+        let near = |key: &NodeKey| {
+            self.graph.nodes.get(*key).is_none_or(|node| {
+                (node.pos.x - pos.x).abs() <= WAITING_TASK_REACH
+                    && (node.pos.y - pos.y).abs() <= WAITING_TASK_REACH
+            })
+        };
+        let waiting = self
+            .waiting_for_chunks
+            .iter()
+            .copied()
+            .filter(near)
+            .collect();
+        self.recheck_waiting_tasks(waiting);
+    }
+
+    fn recheck_waiting_tasks(&mut self, waiting_keys: Vec<NodeKey>) {
         let mut now_ready: Vec<NodeKey> = Vec::new();
         let mut stale: Vec<NodeKey> = Vec::new();
 
-        let waiting_keys: Vec<NodeKey> = self.waiting_for_chunks.iter().copied().collect();
         for node_key in waiting_keys {
             let Some(node) = self.graph.nodes.get(node_key) else {
                 self.waiting_for_chunks.remove(&node_key);
@@ -615,6 +670,7 @@ impl GenerationSchedule {
         if new_data.0.is_none() && new_data.1.is_none() {
             return false;
         }
+        self.changed = true;
         if let Some(high_priority) = new_data.1 {
             self.last_high_priority = high_priority;
             self.queue_dirty = true;
@@ -1058,6 +1114,7 @@ impl GenerationSchedule {
         let Some(old) = self.graph.nodes.remove(node) else {
             return;
         };
+        self.changed = true;
         let mut edge = old.edge;
         while !edge.is_null() {
             let cur = self.graph.edges.remove(edge).expect("edge exists");
@@ -1096,6 +1153,7 @@ impl GenerationSchedule {
 
     #[expect(clippy::too_many_lines)]
     fn receive_chunk(&mut self, pos: ChunkPos, data: RecvChunk) {
+        self.changed = true;
         match data {
             RecvChunk::IO(chunk) => {
                 let mut holder = self.chunk_map.remove(&pos).expect("holder exists");
@@ -1146,7 +1204,7 @@ impl GenerationSchedule {
                 self.chunk_map.insert(pos, holder);
 
                 // A new chunk arrived — unblock any waiting generation tasks
-                self.check_waiting_tasks();
+                self.check_waiting_tasks_near(pos);
             }
             RecvChunk::Generation(data) => {
                 let mut dx = 0;
@@ -1259,7 +1317,7 @@ impl GenerationSchedule {
                 }
 
                 // Neighbor chunks returned to holders — unblock waiting tasks
-                self.check_waiting_tasks();
+                self.check_waiting_tasks_near(pos);
             }
             RecvChunk::GenerationFailure {
                 pos: fail_pos,
@@ -1366,7 +1424,10 @@ impl GenerationSchedule {
             // This must run even when the queue is empty: `garbage_collect_dependencies`
             // is what puts stale dependency holders into the queue in the first place.
             if self.last_unload.elapsed() >= std::time::Duration::from_secs(1) {
-                self.garbage_collect_dependencies();
+                // It looks at every chunk of the world: not worth it when nothing happened.
+                if std::mem::take(&mut self.changed) || !self.unload_chunks.is_empty() {
+                    self.garbage_collect_dependencies();
+                }
                 self.process_unload_queue();
                 self.check_waiting_tasks();
                 self.last_unload = std::time::Instant::now();
@@ -1512,13 +1573,9 @@ impl GenerationSchedule {
                                 n.in_queue = false;
                                 n.in_flight = false;
                             }
+                            // Its chunks can only arrive through `receive_chunk`, which looks at the
+                            // parked tasks around them.
                             self.waiting_for_chunks.insert(task.1);
-                            // Close the TOCTOU window: the chunk we're waiting for may
-                            // have arrived in the recv_chunk drain that happened earlier
-                            // in this same loop iteration, before this task was parked.
-                            // If so, check_waiting_tasks() will immediately re-queue it
-                            // so it isn't stranded with running_task_count==0.
-                            self.check_waiting_tasks();
                             continue;
                         }
 
@@ -1617,12 +1674,16 @@ impl GenerationSchedule {
                         let send_chunk = self.send_chunk.clone();
                         let level = level.clone();
 
-                        self.generation_pool.spawn(move || {
-                            let result = crate::chunk_system::worker_logic::run_generation(
-                                pos, cache, stage, &level,
-                            );
-                            let _ = send_chunk.send((pos, result));
-                        });
+                        let generator_of = level.clone();
+                        spawn_generation(
+                            move || generator_of.world_gen(),
+                            move |generator| {
+                                let result = crate::chunk_system::worker_logic::run_generation(
+                                    pos, cache, stage, &level, generator,
+                                );
+                                let _ = send_chunk.send((pos, result));
+                            },
+                        );
                     }
                 }
             }
@@ -1820,5 +1881,81 @@ impl GenerationSchedule {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{generation_threads, spawn_generation};
+    use crate::generation::generator::{CustomChunkGenerator, WorldGenerator, flat::FlatGenerator};
+    use pumpkin_data::dimension::Dimension;
+    use pumpkin_util::world_seed::Seed;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::thread::current;
+    use std::time::Duration;
+
+    const PATIENCE: Duration = Duration::from_secs(20);
+
+    struct Plugin;
+    impl CustomChunkGenerator for Plugin {
+        fn dimension(&self) -> &Dimension {
+            &Dimension::OVERWORLD
+        }
+        fn seed(&self) -> u64 {
+            0
+        }
+    }
+
+    fn plugin() -> Arc<WorldGenerator> {
+        Arc::new(WorldGenerator::Custom(Arc::new(Plugin)))
+    }
+
+    fn flat() -> Arc<WorldGenerator> {
+        let generator = FlatGenerator::new(
+            Seed(0),
+            Dimension::OVERWORLD,
+            Vec::new(),
+            "minecraft:plains".to_string(),
+        );
+        Arc::new(WorldGenerator::Flat(Box::new(generator)))
+    }
+
+    #[test]
+    fn plugin_worlds_waiting_for_their_plugin_do_not_hold_up_other_worlds() {
+        let (release, wait) = crossbeam::channel::bounded::<()>(0);
+        for _ in 0..generation_threads() {
+            let wait = wait.clone();
+            spawn_generation(plugin, move |_| {
+                let _ = wait.recv_timeout(PATIENCE);
+            });
+        }
+        let (done, result) = mpsc::channel();
+        spawn_generation(flat, move |_| done.send(()).unwrap());
+        assert_eq!(result.recv_timeout(PATIENCE / 2), Ok(()));
+        drop(release);
+    }
+
+    #[test]
+    fn a_world_that_got_a_plugins_generator_meanwhile_moves_to_the_other_pool() {
+        let asked = AtomicBool::new(false);
+        let (done, result) = mpsc::channel();
+        spawn_generation(
+            move || {
+                if asked.swap(true, Ordering::Relaxed) {
+                    plugin()
+                } else {
+                    flat()
+                }
+            },
+            move |generator| {
+                let is_custom = matches!(generator, WorldGenerator::Custom(_));
+                let thread = current().name().map(str::to_owned);
+                done.send((is_custom, thread)).unwrap();
+            },
+        );
+        let (is_custom, thread) = result.recv_timeout(PATIENCE).unwrap();
+        assert!(is_custom);
+        assert!(thread.unwrap().starts_with("PluginChunkGen"));
     }
 }
