@@ -18,10 +18,25 @@ use std::cmp::{Ordering, max};
 use std::collections::{BinaryHeap, HashMap};
 use std::mem::swap;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::Duration;
 use tracing::{debug, error, info, trace, warn};
+
+/// The threads that generate chunks, shared by every world. A server with one world per player
+/// would otherwise have more generation threads than all its other threads together, and more
+/// of them running at once than it has cores.
+fn generation_pool() -> &'static rayon::ThreadPool {
+    static POOL: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
+        let cpus = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads((cpus / 2).clamp(2, 16))
+            .thread_name(|i| format!("ChunkGen-{i}"))
+            .build()
+            .expect("Failed to build Chunk Generation ThreadPool")
+    });
+    &POOL
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct TaskPriority {
@@ -84,7 +99,7 @@ pub struct GenerationSchedule {
     listener: Arc<ChunkListener>,
     lighting_config: LightingEngineConfig,
     last_unload: std::time::Instant,
-    generation_pool: Arc<rayon::ThreadPool>,
+    generation_pool: &'static rayon::ThreadPool,
 }
 
 impl GenerationSchedule {
@@ -140,16 +155,8 @@ impl GenerationSchedule {
             io_lock.clone(),
         ));
 
-        let cpus = thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        let gen_threads = (cpus / 2).clamp(2, 16);
-        let generation_pool = Arc::new(
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(gen_threads)
-                .thread_name(|i| format!("ChunkGen-{i}"))
-                .build()
-                .expect("Failed to build Chunk Generation ThreadPool"),
-        );
-        let max_in_flight = (gen_threads * 2) as u16;
+        let generation_pool = generation_pool();
+        let max_in_flight = (generation_pool.current_num_threads() * 2) as u16;
 
         let level_sched = level;
         let lighting_config = level_sched.lighting_config;
