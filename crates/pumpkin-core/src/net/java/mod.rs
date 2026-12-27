@@ -635,11 +635,7 @@ impl JavaClient {
     pub async fn kick_explicit(&self, reason: &TextComponent, send_packet: bool) {
         if send_packet && let Some(data) = self.serialize_disconnect(reason) {
             // Stalled peer: never flushes -> Close anyway.
-            let _ = tokio::time::timeout(
-                DISCONNECT_FLUSH_TIMEOUT,
-                self.send_and_wait(data, OutgoingPacket::flushed),
-            )
-            .await;
+            let _ = tokio::time::timeout(DISCONNECT_FLUSH_TIMEOUT, self.send_and_flush(data)).await;
         }
         let reason_text = reason.clone().get_text();
         warn!("Closing connection for {}: {reason_text}", self.id);
@@ -650,25 +646,25 @@ impl JavaClient {
         self.send_packet_now_data(packet).await;
     }
 
-    /// Enqueue on the per-connection FIFO and wait until the writer has
-    /// `write_frame`d into the `BufWriter`. Never waits for a TCP flush.
+    /// Enqueue on the per-connection FIFO, also while other packets are held back for the login
+    /// packet.
+    ///
+    /// Never waits for the connection: plugins send from host calls, which should be short.
+    #[allow(clippy::unused_async)]
     pub async fn send_packet_now_data(&self, packet: Bytes) {
-        self.send_and_wait(packet, OutgoingPacket::high_priority)
-            .await;
+        if let Some((packet, packet_len)) = self.reserve_pending_bytes(packet, true) {
+            self.queue_outgoing(OutgoingPacket::normal(packet), packet_len);
+        }
     }
 
-    /// Enqueue and wait for the writer's completion, `Framed` or `Flushed` per `make`.
-    async fn send_and_wait(
-        &self,
-        packet: Bytes,
-        make: fn(Bytes, oneshot::Sender<()>) -> OutgoingPacket,
-    ) {
+    /// Enqueue and wait until the packet is flushed to the socket.
+    async fn send_and_flush(&self, packet: Bytes) {
         let Some((packet, packet_len)) = self.reserve_pending_bytes(packet, true) else {
             return;
         };
 
         let (completion_tx, completion_rx) = oneshot::channel();
-        if !self.queue_outgoing(make(packet, completion_tx), packet_len) {
+        if !self.queue_outgoing(OutgoingPacket::flushed(packet, completion_tx), packet_len) {
             return;
         }
 
@@ -1292,5 +1288,87 @@ impl JavaClient {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Weak;
+
+    /// A client whose connection takes `room` bytes, and no more until the other end reads.
+    fn client(room: usize) -> (JavaClient, tokio::io::DuplexStream) {
+        let (near, far) = tokio::io::duplex(room);
+        let (read, write) = tokio::io::split(near);
+        let pending = PendingConnection::from_transport(
+            Box::new(read),
+            Box::new(write),
+            ([127, 0, 0, 1], 0).into(),
+            0,
+            PacketRateLimiter::new(true, 500.0, 500.0),
+            Weak::new(),
+        );
+        let profile = GameProfile {
+            id: uuid::Uuid::nil(),
+            name: String::new(),
+            properties: ArcSwap::from_pointee(Vec::new()),
+            profile_actions: None,
+        };
+        let mut client = JavaClient::from_pending(pending, profile, PlayerConfig::default());
+        client.start_outgoing_packet_task();
+        (client, far)
+    }
+
+    /// Plugins send from host calls, which should be short.
+    #[tokio::test(start_paused = true)]
+    async fn sending_only_queues_the_packet() {
+        let (client, _far) = client(64);
+        let sends = async {
+            for _ in 0..3 {
+                let packet = Bytes::from(vec![1; 64 * 1024]);
+                client.send_packet_now_data(packet).await;
+                // Lets the writer run into the full connection.
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(1), sends)
+            .await
+            .expect("sending waited");
+    }
+
+    /// The packets before a kick and its message still arrive, whole and in order, also when the
+    /// client only starts to read after the kick.
+    #[tokio::test(start_paused = true)]
+    async fn a_kick_arrives_after_everything_sent_before_it() {
+        use tokio::io::AsyncReadExt;
+
+        let (client, mut far) = client(64);
+        client.connection_state.store(ConnectionState::Play);
+        client.release_held_packets();
+        let mut sent = Vec::new();
+        for n in 1..=5u8 {
+            let packet = vec![n; 100];
+            sent.push(100);
+            sent.extend_from_slice(&packet);
+            if n % 2 == 0 {
+                let send = client.send_packet_now_data(packet.into());
+                tokio::time::timeout(std::time::Duration::from_secs(1), send)
+                    .await
+                    .expect("sending waited");
+            } else {
+                client.try_enqueue_packet_data(packet.into());
+            }
+            tokio::task::yield_now().await;
+        }
+        let reason = TextComponent::text("bye");
+        let kick = client.serialize_disconnect(&reason).unwrap();
+        sent.push(kick.len() as u8);
+        sent.extend_from_slice(&kick);
+        client.try_kick(&reason);
+
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let mut got = vec![0; sent.len()];
+        far.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, sent);
     }
 }

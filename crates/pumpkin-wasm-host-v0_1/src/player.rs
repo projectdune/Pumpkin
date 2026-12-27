@@ -3909,7 +3909,12 @@ impl pumpkin::plugin::player::HostJavaPlayerWithStore<PluginHostState>
             let send_packet = options.teardown_policy
                 != pumpkin::plugin::player::SocketTeardownPolicy::DropConnection;
             if let pumpkin_core::net::ClientPlatform::Java(java) = player.client.as_ref() {
-                java.kick_explicit(&reason, send_packet).await;
+                // Not `kick_explicit`, which waits for the flush.
+                if send_packet {
+                    java.try_kick(&reason);
+                } else {
+                    java.close();
+                }
             }
 
             Ok(())
@@ -4320,15 +4325,21 @@ impl pumpkin::plugin::player::HostBedrockPlayerWithStore<PluginHostState>
             let send_packet = options.teardown_policy
                 != pumpkin::plugin::player::SocketTeardownPolicy::DropConnection;
             if let pumpkin_core::net::ClientPlatform::Bedrock(bedrock) = player.client.as_ref() {
-                bedrock
-                    .kick_explicit(
-                        disconnect_reason,
-                        options.message,
-                        options.skip_message,
-                        options.filtered_message,
-                        send_packet,
-                    )
-                    .await;
+                // On its own, because it waits for the flush.
+                let client = player.client.clone();
+                bedrock.spawn_task(async move {
+                    if let pumpkin_core::net::ClientPlatform::Bedrock(bedrock) = client.as_ref() {
+                        bedrock
+                            .kick_explicit(
+                                disconnect_reason,
+                                options.message,
+                                options.skip_message,
+                                options.filtered_message,
+                                send_packet,
+                            )
+                            .await;
+                    }
+                });
             }
 
             Ok(())
