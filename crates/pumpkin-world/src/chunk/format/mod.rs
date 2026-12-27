@@ -490,6 +490,7 @@ impl ChunkData {
             inhabited_time: AtomicU64::new(root_tag.get_long("InhabitedTime").unwrap_or(0) as u64),
             custom_data: std::sync::Mutex::new(custom_data),
             shared_packet: std::sync::Mutex::default(),
+            light_left_out: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1148,6 +1149,7 @@ impl ChunkData {
             inhabited_time: AtomicU64::new(inhabited_time),
             custom_data: std::sync::Mutex::new(custom_data),
             shared_packet: std::sync::Mutex::default(),
+            light_left_out: std::sync::atomic::AtomicU64::new(0),
         })
     }
 

@@ -86,7 +86,9 @@ pub struct ChunkData {
     pub inhabited_time: AtomicU64,
     pub custom_data: std::sync::Mutex<NbtCompound>,
     /// The chunk's packet and the `packet_revision` it was made from.
-    pub shared_packet: std::sync::Mutex<Option<(u64, Bytes)>>,
+    pub shared_packet: std::sync::Mutex<Option<(u64, u64, Bytes)>>,
+    /// Sections some player may have got without their light. See `ChunkData::leave_out_light`.
+    pub light_left_out: std::sync::atomic::AtomicU64,
 }
 
 pub struct ChunkEntityData {
@@ -644,23 +646,54 @@ impl ChunkData {
             + self.light_engine.changes()
     }
 
-    /// The packet left by `share_packet`, if nothing in it has changed since.
+    /// The sections without a block, one bit each from the lowest.
     #[must_use]
-    pub fn shared_packet(&self) -> Option<Bytes> {
+    pub fn air_sections(&self) -> u64 {
+        self.section.block_sections.read().map_or(0, |sections| {
+            (sections.iter().enumerate())
+                .filter(|(_, section)| section.has_only_air())
+                .fold(0, |air, (i, _)| air | 1 << i)
+        })
+    }
+
+    /// Remembers that a player may get this chunk without the light of these sections. To be
+    /// called before looking whether there are blocks near them: a block that comes later is then
+    /// sure to find them in `take_light_left_out`.
+    pub fn leave_out_light(&self, sections: u64) {
+        self.light_left_out
+            .fetch_or(sections, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Which of these sections were sent without light. Their light has to be sent now.
+    pub fn take_light_left_out(&self, sections: u64) -> u64 {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.light_left_out.load(SeqCst) & sections == 0 {
+            return 0;
+        }
+        self.light_left_out.fetch_and(!sections, SeqCst) & sections
+    }
+
+    /// The packet left by `share_packet`, if nothing in it has changed since and it leaves out the
+    /// light of the same sections.
+    #[must_use]
+    pub fn shared_packet(&self, light_left_out: u64) -> Option<Bytes> {
         let mut shared = self
             .shared_packet
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        shared.take_if(|(revision, _)| *revision != self.packet_revision());
-        shared.as_ref().map(|(_, packet)| packet.clone())
+        shared.take_if(|(revision, left_out, _)| {
+            *revision != self.packet_revision() || *left_out != light_left_out
+        });
+        shared.as_ref().map(|(_, _, packet)| packet.clone())
     }
 
     /// Keeps a packet built after `packet_revision` was read, for the next player.
-    pub fn share_packet(&self, revision: u64, packet: Bytes) {
+    pub fn share_packet(&self, revision: u64, light_left_out: u64, packet: Bytes) {
         *self
             .shared_packet
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((revision, packet));
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((revision, light_left_out, packet));
     }
 
     #[must_use]
@@ -681,6 +714,7 @@ impl ChunkData {
             inhabited_time: std::sync::atomic::AtomicU64::new(0),
             custom_data: std::sync::Mutex::new(NbtCompound::new()),
             shared_packet: std::sync::Mutex::default(),
+            light_left_out: std::sync::atomic::AtomicU64::new(0),
         }
     }
 

@@ -10,12 +10,14 @@ use pumpkin_world::chunk::format::LightContainer;
 use pumpkin_world::chunk::palette::NetworkPalette;
 use std::io::Write;
 
-/// Serializes chunk data for Minecraft 1.18+ through 26.2+.
+/// Serializes chunk data for Minecraft 1.18+ through 26.2+. The client is told nothing about the light
+/// of `light_left_out`, one bit for each section from the lowest.
 #[expect(clippy::too_many_lines)]
 pub fn write_chunk_data(
     chunk: &ChunkData,
     mut write: impl Write,
     version: &JavaMinecraftVersion,
+    light_left_out: u64,
 ) -> Result<(), WritingError> {
     write.write_i32_be(chunk.x)?;
     write.write_i32_be(chunk.z)?;
@@ -226,6 +228,8 @@ pub fn write_chunk_data(
         let mut sky_light_mask = 0u64;
         let mut block_light_mask = 0u64;
 
+        let is_left_out = |section_index: usize| light_left_out >> section_index & 1 == 1;
+
         // Bit 0 represents the section below the world (always empty)
         sky_light_empty_mask |= 1 << 0;
         block_light_empty_mask |= 1 << 0;
@@ -233,6 +237,9 @@ pub fn write_chunk_data(
         // Bits 1..=num_sections represent the actual world sections
         for section_index in 0..num_sections {
             let bit_index = section_index + 1; // Offset by 1 for the below-world section
+            if is_left_out(section_index) {
+                continue; // In neither mask: the client is told nothing.
+            }
 
             // A uniform section (`Empty(v)`, v > 0) is sent as a filled array, as in light updates.
             if has_light(&light_engine.sky_light[section_index]) {
@@ -271,13 +278,13 @@ pub fn write_chunk_data(
 
         // Write Sky Light arrays
         write.write_var_int(&VarInt(sky_light_mask.count_ones() as i32))?;
-        for section_index in 0..num_sections {
+        for section_index in (0..num_sections).filter(|i| !is_left_out(*i)) {
             write_light(&mut write, &light_engine.sky_light[section_index], &light_data_size)?;
         }
 
         // Write Block Light arrays
         write.write_var_int(&VarInt(block_light_mask.count_ones() as i32))?;
-        for section_index in 0..num_sections {
+        for section_index in (0..num_sections).filter(|i| !is_left_out(*i)) {
             write_light(&mut write, &light_engine.block_light[section_index], &light_data_size)?;
         }
     }

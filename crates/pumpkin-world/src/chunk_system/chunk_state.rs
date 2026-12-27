@@ -291,6 +291,7 @@ impl Chunk {
                 inhabited_time: AtomicU64::new(0),
                 custom_data: Mutex::new(NbtCompound::new()),
                 shared_packet: std::sync::Mutex::default(),
+                light_left_out: std::sync::atomic::AtomicU64::new(0),
             })),
         ) {
             Self::Proto(proto) => proto,
@@ -339,6 +340,7 @@ impl Chunk {
             inhabited_time: AtomicU64::new(0),
             custom_data: Mutex::new(NbtCompound::new()),
             shared_packet: std::sync::Mutex::default(),
+            light_left_out: std::sync::atomic::AtomicU64::new(0),
         };
 
         *self = Self::Level(Arc::new(chunk));

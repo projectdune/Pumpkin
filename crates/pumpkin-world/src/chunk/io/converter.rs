@@ -496,6 +496,7 @@ mod tests {
             inhabited_time: AtomicU64::new(12345),
             custom_data: Mutex::new(NbtCompound::default()),
             shared_packet: std::sync::Mutex::default(),
+            light_left_out: std::sync::atomic::AtomicU64::new(0),
         };
         chunk.set_custom_data("test_ns", "flag", NbtTag::Int(99));
 

@@ -2,7 +2,7 @@ pub mod light;
 pub mod util;
 pub mod v1_18;
 
-pub use light::ChunkLightExt;
+pub use light::{ChunkLightExt, light_of_sections};
 
 use pumpkin_data::packet::clientbound::play::LEVEL_CHUNK_WITH_LIGHT;
 use pumpkin_protocol::ClientPacket;
@@ -38,7 +38,29 @@ impl ClientPacket for CChunkData<'_> {
         write: impl Write,
         version: &JavaMinecraftVersion,
     ) -> Result<(), WritingError> {
-        v1_18::write_chunk_data(self.0, write, version)
+        v1_18::write_chunk_data(self.0, write, version, 0)
+    }
+}
+
+/// `CChunkData` without the light of `light_left_out`, one bit for each section from the lowest.
+pub struct CPartlyLitChunk<'a> {
+    pub chunk: &'a ChunkData,
+    pub light_left_out: u64,
+}
+
+impl MultiVersionJavaPacket for CPartlyLitChunk<'_> {
+    fn to_id(version: JavaMinecraftVersion) -> i32 {
+        LEVEL_CHUNK_WITH_LIGHT.to_id(version)
+    }
+}
+
+impl ClientPacket for CPartlyLitChunk<'_> {
+    fn write_packet_data(
+        &self,
+        write: impl Write,
+        version: &JavaMinecraftVersion,
+    ) -> Result<(), WritingError> {
+        v1_18::write_chunk_data(self.chunk, write, version, self.light_left_out)
     }
 }
 

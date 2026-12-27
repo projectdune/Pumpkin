@@ -3077,7 +3077,11 @@ impl Player {
             |batch| match self.client.as_ref() {
                 ClientPlatform::Java(_) => {
                     let share = world.players.load().len() >= SHARED_CHUNKS_FROM;
-                    let encoded = crate::net::ChunkSender::encode_batch(&batch, share);
+                    let encoded = crate::net::ChunkSender::encode_batch(
+                        &batch,
+                        &world.level.loaded_chunks,
+                        share,
+                    );
                     let current_epoch = self.chunk_send_epoch.load(Ordering::Relaxed);
                     let (sent, total_sent_chunks) = self.chunk_sender.try_lock().map_or_else(
                         |_| (Vec::new(), 0),
