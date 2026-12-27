@@ -1,4 +1,5 @@
 use std::collections::hash_map::Entry;
+use std::num::NonZero;
 use std::sync::atomic::{
     AtomicBool, AtomicU32,
     Ordering::{self, Relaxed},
@@ -47,6 +48,11 @@ use player_moves::{SentMove, Viewer};
 /// Vanilla `ServerEntity.TOLERANCE_LEVEL_POSITION`: shorter moves are not sent.
 const MIN_MOVE_SQUARED: f64 = 7.629_394_531_25e-6;
 
+/// How far a player walks before it is looked up again which entities it sees, squared. Tracking
+/// ranges are 32 blocks and more; crossing into another section or a chunk arriving is always
+/// looked at.
+const RECHECK_AFTER_SQUARED: f64 = 2.0 * 2.0;
+
 /// Vanilla `VecDeltaCodec.encode`: Java `Math.round` on the 1/4096
 fn encode_pos(value: f64) -> i64 {
     (value * 4096.0 + 0.5).floor() as i64
@@ -90,6 +96,8 @@ pub struct TrackedEntity {
     /// Bedrock players in `seen_by`.
     bedrock_watchers: AtomicU32,
     pub last_section_pos: AtomicCell<Vector3<i32>>,
+    /// For a player: where it was when `update_player_position` last looked around it.
+    checked_pos: AtomicCell<Option<Vector3<f64>>>,
     tick_count: AtomicU32,
     teleport_delay: AtomicU32,
     was_on_ground: AtomicBool,
@@ -142,6 +150,7 @@ impl TrackedEntity {
             seen_by: RwLock::default(),
             bedrock_watchers: AtomicU32::new(0),
             last_section_pos: AtomicCell::new(last_section_pos),
+            checked_pos: AtomicCell::new(None),
             tick_count: AtomicU32::new(0),
             teleport_delay: AtomicU32::new(0),
             was_on_ground: AtomicBool::new(on_ground),
@@ -429,10 +438,19 @@ impl TrackedEntity {
     }
 
     pub fn update_player(&self, player: &Arc<Player>, _world: &World) {
-        self.update_player_in_range(player, self.get_effective_range());
+        self.update_player_in_range(
+            player,
+            self.get_effective_range(),
+            get_view_distance(player),
+        );
     }
 
-    fn update_player_in_range(&self, player: &Arc<Player>, effective_range: u32) {
+    fn update_player_in_range(
+        &self,
+        player: &Arc<Player>,
+        effective_range: u32,
+        view_distance: NonZero<u8>,
+    ) {
         if player.get_entity().entity_id == self.entity_id {
             return;
         }
@@ -444,7 +462,7 @@ impl TrackedEntity {
         let dz = player_pos.z - entity_pos.z;
         let dist_sq = dx.mul_add(dx, dz * dz);
 
-        let player_vd = get_view_distance(player).get() as i32;
+        let player_vd = i32::from(view_distance.get());
         let visible_range_blocks = f64::from((effective_range as i32).min(player_vd) * 16);
         let range_sq = visible_range_blocks * visible_range_blocks;
 
@@ -483,7 +501,7 @@ impl TrackedEntity {
                 }
                 self.add_pairing(player);
             }
-        } else {
+        } else if self.is_seen_by(&player.gameprofile.id) {
             self.remove_player(player);
         }
     }
@@ -491,7 +509,7 @@ impl TrackedEntity {
     pub fn update_players(&self, players: &[Arc<Player>], _world: &World) {
         let effective_range = self.get_effective_range();
         for player in players {
-            self.update_player_in_range(player, effective_range);
+            self.update_player_in_range(player, effective_range, get_view_distance(player));
         }
     }
 
@@ -987,22 +1005,42 @@ impl EntityTracker {
         }
     }
 
-    pub fn update_player_position(&self, player: &Arc<Player>, world: &World) {
+    /// Vanilla `ChunkMap.move`, but a player that hardly moved since the last time is left out,
+    /// unless its view changed: with N players around, every step costs N checks both ways.
+    pub fn update_player_position(&self, player: &Arc<Player>, world: &World, view_changed: bool) {
+        let entity_id = player.get_entity().entity_id;
         let pos = player.get_entity().pos.load();
         let new_pos = Vector3::new(
             get_section_cord(pos.x.floor() as i32),
             get_section_cord(pos.y.floor() as i32),
             get_section_cord(pos.z.floor() as i32),
         );
-        if let Some(tracked) = self.entity_map.get(&player.get_entity().entity_id) {
+        if let Some(tracked) = self.entity_map.get(&entity_id) {
+            let checked = tracked.checked_pos.load();
+            if !view_changed
+                && tracked.last_section_pos.load() == new_pos
+                && checked.is_some_and(|checked| {
+                    checked.squared_distance_to_vec(&pos) < RECHECK_AFTER_SQUARED
+                })
+            {
+                return;
+            }
+            // The next step looks again after the view has moved: its chunks go only now.
+            tracked.checked_pos.store((!view_changed).then_some(pos));
             tracked.last_section_pos.store(new_pos);
         }
+        let view_distance = get_view_distance(player);
         for entry in &self.entity_map {
-            if *entry.key() == player.get_entity().entity_id {
+            let tracked = entry.value();
+            if *entry.key() == entity_id {
                 let players = world.players.load();
-                entry.value().update_players(players.as_ref(), world);
+                tracked.update_players(players.as_ref(), world);
             } else {
-                entry.value().update_player(player, world);
+                tracked.update_player_in_range(
+                    player,
+                    tracked.get_effective_range(),
+                    view_distance,
+                );
             }
         }
     }
