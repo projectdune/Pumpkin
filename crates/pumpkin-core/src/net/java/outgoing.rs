@@ -58,18 +58,12 @@ impl FlushRequest {
     }
 }
 
-pub enum Completion {
-    /// After `write_frame` into the `BufWriter`.
-    Framed(oneshot::Sender<()>),
-    /// After the TCP flush. Disconnect: `close()` follows, so the flush must be done.
-    /// Flushes also while suspended, else a kick awaited inside the tick waits on its own barrier.
-    Flushed(oneshot::Sender<()>),
-}
-
 pub enum OutgoingPacket {
     Data {
         data: Bytes,
-        completion: Option<Completion>,
+        /// Sent after the TCP flush. Disconnect: `close()` follows, so the flush must be done.
+        /// Flushes also while suspended, else a kick awaited inside the tick waits on its own barrier.
+        flushed: Option<oneshot::Sender<()>>,
     },
     /// End-of-tick barrier (`Connection.flushChannel`).
     Flush,
@@ -77,41 +71,35 @@ pub enum OutgoingPacket {
 
 struct FramePacket {
     data: Bytes,
-    completion: Option<Completion>,
+    flushed: Option<oneshot::Sender<()>>,
 }
 
 impl OutgoingPacket {
     pub const fn normal(data: Bytes) -> Self {
         Self::Data {
             data,
-            completion: None,
+            flushed: None,
         }
     }
 
-    pub const fn high_priority(data: Bytes, completion: oneshot::Sender<()>) -> Self {
+    pub const fn flushed(data: Bytes, flushed: oneshot::Sender<()>) -> Self {
         Self::Data {
             data,
-            completion: Some(Completion::Framed(completion)),
-        }
-    }
-
-    pub const fn flushed(data: Bytes, completion: oneshot::Sender<()>) -> Self {
-        Self::Data {
-            data,
-            completion: Some(Completion::Flushed(completion)),
+            flushed: Some(flushed),
         }
     }
 
     fn ingest(self, flush_request: &mut FlushRequest, packets: &mut VecDeque<FramePacket>) {
         match self {
             Self::Flush => *flush_request = flush_request.merge(FlushRequest::Always),
-            Self::Data { data, completion } => {
-                *flush_request = flush_request.merge(match completion {
-                    Some(Completion::Flushed(_)) => FlushRequest::Always,
+            Self::Data { data, flushed } => {
+                *flush_request = flush_request.merge(if flushed.is_some() {
+                    FlushRequest::Always
+                } else {
                     // off-tick sends flush at once -> mid-tick ones wait for `Flush`.
-                    Some(Completion::Framed(_)) | None => FlushRequest::IfNotSuspended,
+                    FlushRequest::IfNotSuspended
                 });
-                packets.push_back(FramePacket { data, completion });
+                packets.push_back(FramePacket { data, flushed });
             }
         }
     }
@@ -217,7 +205,7 @@ struct FlushState {
     unflushed: bool,
     /// Tokio clock so paused-time tests drive the 50ms fallback.
     last_tcp_flush: Instant,
-    /// `Completion::Flushed` of written frames. Sent after the next successful flush.
+    /// `OutgoingPacket::Data::flushed` of written frames. Sent after the next successful flush.
     on_flush: Vec<oneshot::Sender<()>>,
 }
 
@@ -376,18 +364,12 @@ async fn write_queued_frames<W: AsyncWrite + Unpin + Send + 'static>(
         let written_bytes: usize = returned_batch.iter().map(|packet| packet.data.len()).sum();
         decrement_pending_bytes(&ctx.pending_bytes, written_bytes);
 
-        // The frame is in the `BufWriter`
-        // `Framed` releases now
-        // `Flushed` waits for the TCP flush
-        for packet in returned_batch {
-            match packet.completion {
-                Some(Completion::Framed(completion)) => {
-                    let _ = completion.send(());
-                }
-                Some(Completion::Flushed(completion)) => on_flush.push(completion),
-                None => {}
-            }
-        }
+        // The frame is only in the `BufWriter` so far.
+        on_flush.extend(
+            returned_batch
+                .into_iter()
+                .filter_map(|packet| packet.flushed),
+        );
     }
 
     Some(writer)
@@ -786,85 +768,6 @@ mod tests {
         writer.await.unwrap();
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn send_packet_now_does_not_flush_while_suspended() {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let flushes = Arc::new(AtomicUsize::new(0));
-        let suspend = Arc::new(AtomicBool::new(true));
-        let close = CancellationToken::new();
-
-        let writer = spawn_writer(rx, writes, flushes.clone(), suspend, close.clone());
-
-        tx.send(packet(1)).unwrap();
-        let (done_tx, done_rx) = oneshot::channel();
-        tx.send(OutgoingPacket::high_priority(
-            Bytes::from_static(&[2]),
-            done_tx,
-        ))
-        .unwrap();
-        tokio::time::timeout(Duration::from_millis(50), done_rx)
-            .await
-            .expect("send_packet_now must complete without waiting for tick-end flush")
-            .expect("writer dropped");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(
-            flushes.load(Ordering::SeqCst),
-            0,
-            "send_packet_now must not flush CBlockEvent / entity motion mid-tick"
-        );
-
-        tx.send(OutgoingPacket::Flush).unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(flushes.load(Ordering::SeqCst), 1);
-
-        drop(tx);
-        close.cancel();
-        writer.await.unwrap();
-    }
-
-    /// Unsuspended, `high_priority` requests a flush -> the completion is tied to
-    /// `write_frame`, so a stalled TCP flush must not hold it back.
-    #[tokio::test(start_paused = true)]
-    async fn send_packet_now_completes_before_the_tcp_flush() {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let flush_polls = Arc::new(AtomicUsize::new(0));
-        let close = CancellationToken::new();
-
-        let writer = tokio::spawn(run_outgoing_packet_writer(
-            rx,
-            TCPNetworkEncoder::new(StalledFlushWriter {
-                flush_polls: flush_polls.clone(),
-            }),
-            close.clone(),
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicUsize::new(0)),
-            0,
-        ));
-
-        let (done_tx, done_rx) = oneshot::channel();
-        tx.send(OutgoingPacket::high_priority(
-            Bytes::from_static(&[1]),
-            done_tx,
-        ))
-        .unwrap();
-
-        tokio::time::timeout(Duration::from_millis(50), done_rx)
-            .await
-            .expect("send_packet_now must not wait for the TCP flush")
-            .expect("writer dropped");
-
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(
-            flush_polls.load(Ordering::SeqCst),
-            1,
-            "the flush was attempted and is still pending"
-        );
-
-        // Close during the stall
-        writer.abort();
-    }
-
     /// `kick_explicit` closes on completion: must not fire while the frame sits in the buffer.
     #[tokio::test(start_paused = true)]
     async fn disconnect_completes_only_after_the_tcp_flush() {
@@ -1042,47 +945,6 @@ mod tests {
         let payloads: Vec<u8> = written.chunks(2).map(|frame| frame[1]).collect();
         assert_eq!(payloads, [1, 2, 3], "one [len, id] frame per queued packet");
         assert_eq!(flushes.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn send_packet_now_does_not_overtake_queued_tick_packets() {
-        const TICK: u8 = 0xAA;
-        const NOW: u8 = 0xBB;
-
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let flushes = Arc::new(AtomicUsize::new(0));
-        let suspend = Arc::new(AtomicBool::new(true));
-        let close = CancellationToken::new();
-
-        let writer = spawn_writer(rx, writes.clone(), flushes, suspend, close.clone());
-
-        tx.send(packet(TICK)).unwrap();
-        let (done_tx, done_rx) = oneshot::channel();
-        tx.send(OutgoingPacket::high_priority(
-            Bytes::from_static(&[NOW]),
-            done_tx,
-        ))
-        .unwrap();
-        tokio::time::timeout(Duration::from_millis(50), done_rx)
-            .await
-            .expect("send_packet_now must complete")
-            .expect("writer dropped");
-
-        let written = writes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let tick_at = written.iter().position(|&b| b == TICK);
-        let now_at = written.iter().position(|&b| b == NOW);
-        assert!(
-            tick_at.is_some() && now_at.is_some() && tick_at < now_at,
-            "FIFO: tick packet {TICK:#x} must be written before send_packet_now {NOW:#x}, got {written:?}"
-        );
-
-        drop(tx);
-        close.cancel();
-        writer.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]

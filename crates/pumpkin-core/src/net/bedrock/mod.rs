@@ -321,7 +321,7 @@ impl BedrockClient {
 
     pub async fn kick(&self, reason: DisconnectReason, message: String) {
         warn!("Closing connection for {}: {message}", self.address);
-        self.send_packet(&CDisconnect::new(reason as i32, message))
+        self.send_packet_and_wait(&CDisconnect::new(reason as i32, message))
             .await;
         let _ = self
             .session
@@ -340,7 +340,7 @@ impl BedrockClient {
     ) {
         warn!("Closing connection for {}: {message}", self.address);
         if send_packet {
-            self.send_packet(&CDisconnect {
+            self.send_packet_and_wait(&CDisconnect {
                 reason: pumpkin_protocol::codec::var_int::VarInt(reason as i32),
                 skip_message,
                 message,
@@ -550,6 +550,15 @@ impl BedrockClient {
         }
     }
 
+    /// Sends a packet and waits until the session has taken it, for a flush that follows.
+    async fn send_packet_and_wait<P: BClientPacket>(&self, packet: &P) {
+        let mut data = Vec::new();
+        match self.write_game_packet(packet, &mut data).await {
+            Ok(()) => self.send_game_packet_and_wait(data.into()).await,
+            Err(err) => error!("Failed to serialize Bedrock packet: {err}"),
+        }
+    }
+
     pub async fn enqueue_client_packet<P: BClientPacket>(&self, packet: &P) {
         let mut data = Vec::new();
         match self.write_game_packet(packet, &mut data).await {
@@ -565,7 +574,14 @@ impl BedrockClient {
         }
     }
 
+    /// Queues a packet in order. Never waits for the connection, like the Java client's
+    /// `send_packet_now_data`.
+    #[allow(clippy::unused_async)]
     pub async fn send_game_packet(&self, packet_data: Bytes) {
+        self.try_enqueue_packet_data(packet_data);
+    }
+
+    async fn send_game_packet_and_wait(&self, packet_data: Bytes) {
         if self.is_closed() {
             return;
         }
