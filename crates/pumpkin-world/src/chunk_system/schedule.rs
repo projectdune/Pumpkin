@@ -1317,6 +1317,7 @@ impl GenerationSchedule {
                             node.in_queue = true;
                             let mut priority =
                                 Self::calc_priority(&self.last_level, &self.wanted, node);
+                            // Counts only without `near_first`: there `urgency` decides.
                             priority.eff_level = priority.eff_level.saturating_sub(50);
                             self.queue.push(TaskHeapNode(priority, first_task));
                         }
