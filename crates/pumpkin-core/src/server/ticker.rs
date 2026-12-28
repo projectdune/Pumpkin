@@ -130,6 +130,9 @@ impl Ticker {
             }
 
             server.update_tick_times(tick_duration_nanos);
+            server
+                .chunk_budget
+                .end_tick(tick_duration_nanos, manager.nanoseconds_per_tick());
             tick_profile::end_tick(server.simulation_pool.current_num_threads());
 
             if server.stop_token.is_cancelled() {

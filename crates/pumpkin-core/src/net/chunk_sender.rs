@@ -19,6 +19,7 @@ use pumpkin_world::cylindrical_chunk_iterator::Cylindrical;
 use pumpkin_world::level::{Level, SyncChunk};
 
 use crate::net::ClientPlatform;
+use crate::net::chunk_budget::{ChunkBudget, Portion};
 
 const MIN_CHUNKS_PER_TICK: f32 = 0.1;
 const MAX_CHUNKS_PER_TICK: f32 = 500.0;
@@ -226,9 +227,9 @@ impl ChunkSender {
         level: &Level,
         center: Vector2<i32>,
         view_distance: NonZero<u8>,
+        portion: &mut Portion,
     ) -> Vec<PreparedChunk> {
-        let quota_limit = self.send_quota.floor() as usize;
-        let mut ready = Vec::with_capacity(quota_limit);
+        let mut ready = Vec::new();
 
         // If pending_chunks is small, sorting it directly avoids scanning offsets.
         if self.pending_chunks.len() <= 16 {
@@ -240,11 +241,10 @@ impl ChunkSender {
             });
 
             for pos in sorted {
-                if ready.len() >= quota_limit {
-                    break;
-                }
-
                 if let Some(chunk) = level.loaded_chunks.get(&pos) {
+                    if !portion.take(pos.x - center.x, pos.y - center.y) {
+                        break;
+                    }
                     ready.push(PreparedChunk {
                         position: pos,
                         chunk: chunk.value().clone(),
@@ -255,7 +255,7 @@ impl ChunkSender {
             // Re-use precompiled cylindrical chunk view LUT which is already sorted center-outward.
             let offsets = Cylindrical::get_offsets(view_distance.get());
             for &(dx, dy) in offsets {
-                if ready.len() >= quota_limit {
+                if portion.is_empty() {
                     break;
                 }
 
@@ -263,6 +263,9 @@ impl ChunkSender {
                 if self.pending_chunks.contains(&pos)
                     && let Some(chunk) = level.loaded_chunks.get(&pos)
                 {
+                    if !portion.take(i32::from(dx), i32::from(dy)) {
+                        break;
+                    }
                     ready.push(PreparedChunk {
                         position: pos,
                         chunk: chunk.value().clone(),
@@ -273,10 +276,10 @@ impl ChunkSender {
             // Fallback for any pending chunks outside the precomputed table
             if ready.is_empty() {
                 for &pos in &self.pending_chunks {
-                    if ready.len() >= quota_limit {
-                        break;
-                    }
                     if let Some(chunk) = level.loaded_chunks.get(&pos) {
+                        if !portion.take(pos.x - center.x, pos.y - center.y) {
+                            break;
+                        }
                         ready.push(PreparedChunk {
                             position: pos,
                             chunk: chunk.value().clone(),
@@ -292,6 +295,7 @@ impl ChunkSender {
     pub fn prepare_batch(
         &mut self,
         level: &Level,
+        budget: &ChunkBudget,
         player_chunk: Vector2<i32>,
         view_distance: NonZero<u8>,
         epoch: u32,
@@ -309,7 +313,10 @@ impl ChunkSender {
             return None;
         }
 
-        let candidates = self.collect_sorted_candidates(level, player_chunk, view_distance);
+        let mut portion = budget.portion(self.send_quota.floor() as usize);
+        let candidates =
+            self.collect_sorted_candidates(level, player_chunk, view_distance, &mut portion);
+        budget.spend(&portion);
         if candidates.is_empty() {
             return None;
         }
