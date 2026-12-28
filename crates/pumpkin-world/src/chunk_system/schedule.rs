@@ -28,6 +28,17 @@ fn generation_threads() -> usize {
     (cpus / 2).clamp(2, 16)
 }
 
+/// Gives this thread about a tenth of the processor time of the server's other threads when there
+/// is not enough for all. With many new chunks at once these come later then, but the ticks and
+/// what players do go on.
+fn yield_to_other_threads() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: it takes no pointers. On Linux 0 stands for the calling thread only.
+    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) } != 0 {
+        debug!("Can't lower the priority of a chunk thread");
+    }
+}
+
 /// The threads that generate chunks, shared by every world. A server with one world per player
 /// would otherwise have more generation threads than all its other threads together, and more
 /// of them running at once than it has cores.
@@ -39,6 +50,7 @@ fn generation_pool(custom: bool) -> &'static rayon::ThreadPool {
         rayon::ThreadPoolBuilder::new()
             .num_threads(generation_threads())
             .thread_name(move |i| format!("{name}-{i}"))
+            .start_handler(|_| yield_to_other_threads())
             .build()
             .expect("Failed to build Chunk Generation ThreadPool")
     }
@@ -224,6 +236,7 @@ impl GenerationSchedule {
         let handle = thread::Builder::new()
             .name("Schedule".to_string())
             .spawn(move || {
+                yield_to_other_threads();
                 let scheduler = Self {
                     queue: BinaryHeap::new(),
                     graph: DAG::default(),
@@ -1997,6 +2010,18 @@ mod tests {
     use std::time::Duration;
 
     const PATIENCE: Duration = Duration::from_secs(20);
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_generation_threads_give_way() {
+        // SAFETY: it takes no pointers. On Linux 0 stands for the calling thread only.
+        let priority = || unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        let own = priority();
+        for custom in [false, true] {
+            assert_eq!(super::generation_pool(custom).install(priority), 10);
+        }
+        assert_eq!(priority(), own);
+    }
 
     struct Plugin;
     impl CustomChunkGenerator for Plugin {
