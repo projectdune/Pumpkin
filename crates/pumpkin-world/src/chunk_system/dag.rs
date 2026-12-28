@@ -1,6 +1,10 @@
 use super::ChunkPos;
 use super::chunk_state::StagedChunkEnum;
 use slotmap::{Key, SlotMap, new_key_type};
+use std::sync::LazyLock;
+use std::time::Instant;
+
+static FIRST_ASKED: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 #[derive(Clone, Debug)]
 pub struct Node {
@@ -9,6 +13,8 @@ pub struct Node {
     pub in_degree: u32,
     pub in_queue: bool,
     pub in_flight: bool,
+    /// When the task came up, in seconds since the first one did.
+    pub asked: u32,
     pub edge: EdgeKey,
 }
 
@@ -21,6 +27,7 @@ impl Node {
             in_degree: 0,
             in_queue: false,
             in_flight: false,
+            asked: FIRST_ASKED.elapsed().as_secs() as u32,
             edge: EdgeKey::null(),
         }
     }

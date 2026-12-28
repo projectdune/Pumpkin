@@ -2336,6 +2336,11 @@ impl pumpkin_world::generation::generator::CustomChunkGenerator for WasmChunkGen
         self.seed
     }
 
+    fn any_order(&self) -> bool {
+        // Outside its area and in features the plugin isn't asked, and it builds one chunk at a time.
+        self.area.is_some()
+    }
+
     fn step_to_biomes(&self, chunk: &mut pumpkin_world::ProtoChunk) {
         if let Some(area) = &self.area {
             chunk.flat_biome_map.fill(area.biome as u8);

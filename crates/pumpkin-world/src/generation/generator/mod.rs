@@ -72,6 +72,12 @@ pub trait CustomChunkGenerator: Send + Sync {
         cache.chunks[mid].get_proto_chunk_mut().stage = StagedChunkEnum::Features;
     }
 
+    /// Whether a chunk comes out the same whatever order the chunks are generated in, as it does
+    /// when nothing in one chunk reaches into another.
+    fn any_order(&self) -> bool {
+        false
+    }
+
     fn set_structure_starts(&self, _chunk: &mut ProtoChunk) {}
     fn set_structure_references(&self, _chunk: &mut ProtoChunk) {}
 }
@@ -98,6 +104,15 @@ impl WorldGenerator {
             Self::Noise(noise_gen) => noise_gen.random_config.seed,
             Self::Flat(flat_gen) => flat_gen.seed,
             Self::Custom(custom_gen) => custom_gen.seed(),
+        }
+    }
+
+    /// See `CustomChunkGenerator::any_order`.
+    #[must_use]
+    pub fn any_order(&self) -> bool {
+        match self {
+            Self::Noise(_) | Self::Flat(_) => false,
+            Self::Custom(custom_gen) => custom_gen.any_order(),
         }
     }
 

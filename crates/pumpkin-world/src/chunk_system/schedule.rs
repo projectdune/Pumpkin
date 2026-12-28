@@ -70,13 +70,15 @@ const WAITING_TASK_REACH: i32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct TaskPriority {
+    /// Same for all tasks unless `Wanted::near_first`.
+    urgency: (i64, u8),
     stage: u8,
     x: i32,
     z: i32,
     eff_level: i8,
 }
 
-pub(crate) struct TaskHeapNode(TaskPriority, NodeKey);
+pub(crate) struct TaskHeapNode(pub(crate) TaskPriority, pub(crate) NodeKey);
 impl PartialEq for TaskHeapNode {
     fn eq(&self, other: &Self) -> bool {
         self.0 == other.0
@@ -100,12 +102,39 @@ impl Ord for TaskHeapNode {
     }
 }
 
+/// Which chunks of the world to finish first.
+#[derive(Default)]
+pub(crate) struct Wanted {
+    /// Chunks somebody is waiting for.
+    pub(crate) around: Vec<ChunkPos>,
+    /// Finish the chunks near players before starting on the ones further away. Otherwise every
+    /// chunk goes through a stage before any goes on to the next: features reach into the chunks
+    /// around them, and what they place there depends on the order. Only for generators where it
+    /// does not (`WorldGenerator::any_order`).
+    pub(crate) near_first: bool,
+}
+
+impl Wanted {
+    fn urgency(&self, eff_level: i8, task: &Node) -> (i64, u8) {
+        if self.near_first {
+            // Every second a task waits counts like one chunk closer, so that the far ones get their
+            // turn while somebody keeps moving. Of two equal ones, the one closest to a finished chunk.
+            (
+                i64::from(task.asked) + i64::from(eff_level),
+                u8::MAX - task.stage as u8,
+            )
+        } else {
+            (0, 0)
+        }
+    }
+}
+
 pub struct GenerationSchedule {
     queue: BinaryHeap<TaskHeapNode>,
     graph: DAG,
 
     last_level: ChunkLevel,
-    last_high_priority: Vec<ChunkPos>,
+    wanted: Wanted,
     send_level: Arc<LevelChannel>,
 
     public_chunk_map: Arc<LoadedChunks>,
@@ -197,7 +226,7 @@ impl GenerationSchedule {
                     queue: BinaryHeap::new(),
                     graph: DAG::default(),
                     last_level: ChunkLevel::default(),
-                    last_high_priority: Vec::new(),
+                    wanted: Wanted::default(),
                     send_level: level_channel,
                     public_chunk_map: level_sched.loaded_chunks.clone(),
                     loaded_chunk_changes: level_sched.loaded_chunk_changes.clone(),
@@ -256,12 +285,12 @@ impl GenerationSchedule {
         }
     }
 
-    fn calc_priority(
+    pub(crate) fn calc_priority(
         last_level: &ChunkLevel,
-        last_high_priority: &[ChunkPos],
-        pos: ChunkPos,
-        stage: StagedChunkEnum,
+        wanted: &Wanted,
+        task: &Node,
     ) -> TaskPriority {
+        let Node { pos, stage, .. } = *task;
         let max_r = match stage {
             StagedChunkEnum::Full | StagedChunkEnum::Spawn => 0,
             StagedChunkEnum::Lighting | StagedChunkEnum::Features => 1,
@@ -284,22 +313,25 @@ impl GenerationSchedule {
         }
         if eff_level == ChunkLoading::MAX_LEVEL {
             return TaskPriority {
+                urgency: wanted.urgency(127, task),
                 eff_level: 127,
                 stage: stage as u8,
                 x: pos.x,
                 z: pos.y,
             };
         }
-        if !last_high_priority.is_empty() {
+        if !wanted.around.is_empty() {
             let mut min_dst = i32::MAX;
-            for i in last_high_priority {
+            for i in &wanted.around {
                 let dst = max((i.x - pos.x).abs(), (i.y - pos.y).abs());
                 min_dst = min_dst.min(dst);
                 if dst <= StagedChunkEnum::FULL_RADIUS
                     && stage <= StagedChunkEnum::FULL_DEPENDENCIES[dst as usize]
                 {
+                    let eff_level = eff_level.saturating_sub(100).saturating_add(dst as i8);
                     return TaskPriority {
-                        eff_level: eff_level.saturating_sub(100).saturating_add(dst as i8),
+                        urgency: wanted.urgency(eff_level, task),
+                        eff_level,
                         stage: stage as u8,
                         x: pos.x,
                         z: pos.y,
@@ -309,6 +341,7 @@ impl GenerationSchedule {
             eff_level = eff_level.saturating_add(min_dst.min(60) as i8);
         }
         TaskPriority {
+            urgency: wanted.urgency(eff_level, task),
             eff_level,
             stage: stage as u8,
             x: pos.x,
@@ -323,12 +356,7 @@ impl GenerationSchedule {
         let mut tasks: Vec<_> = self.queue.drain().collect();
         for i in &mut tasks {
             if let Some(node) = self.graph.nodes.get(i.1) {
-                i.0 = Self::calc_priority(
-                    &self.last_level,
-                    &self.last_high_priority,
-                    node.pos,
-                    node.stage,
-                );
+                i.0 = Self::calc_priority(&self.last_level, &self.wanted, node);
             }
         }
         self.queue = BinaryHeap::from(tasks);
@@ -340,7 +368,7 @@ impl GenerationSchedule {
         queue: &mut BinaryHeap<TaskHeapNode>,
         chunk_map: &HashMapType<ChunkPos, ChunkHolder>,
         last_level: &ChunkLevel,
-        last_high_priority: &[ChunkPos],
+        wanted: &Wanted,
         waiting_for_chunks: &HashSetType<NodeKey>,
     ) -> usize {
         debug_assert!(queue.is_empty());
@@ -371,7 +399,7 @@ impl GenerationSchedule {
             }
 
             if node.in_degree == 0 && !node.in_queue {
-                ready.push((key, node.pos, node.stage));
+                ready.push(key);
             }
         }
 
@@ -392,12 +420,7 @@ impl GenerationSchedule {
                     {
                         target_node.in_queue = true;
                         queue.push(TaskHeapNode(
-                            Self::calc_priority(
-                                last_level,
-                                last_high_priority,
-                                target_node.pos,
-                                target_node.stage,
-                            ),
+                            Self::calc_priority(last_level, wanted, target_node),
                             cur.to,
                         ));
                     }
@@ -406,14 +429,14 @@ impl GenerationSchedule {
             }
         }
 
-        for (key, pos, stage) in ready {
+        for key in ready {
             if let Some(node) = graph.nodes.get_mut(key)
                 && node.in_degree == 0
                 && !node.in_queue
             {
                 node.in_queue = true;
                 queue.push(TaskHeapNode(
-                    Self::calc_priority(last_level, last_high_priority, pos, stage),
+                    Self::calc_priority(last_level, wanted, node),
                     key,
                 ));
             }
@@ -434,7 +457,7 @@ impl GenerationSchedule {
         graph: &mut DAG,
         queue: &mut BinaryHeap<TaskHeapNode>,
         last_level: &ChunkLevel,
-        last_high_priority: &[ChunkPos],
+        wanted: &Wanted,
         dependency_task: NodeKey,
         chunk_pos: ChunkPos,
         holder: &mut ChunkHolder,
@@ -513,12 +536,7 @@ impl GenerationSchedule {
             {
                 n.in_queue = true;
                 queue.push(TaskHeapNode(
-                    Self::calc_priority(
-                        last_level,
-                        last_high_priority,
-                        chunk_pos,
-                        StagedChunkEnum::from(start as u8),
-                    ),
+                    Self::calc_priority(last_level, wanted, n),
                     entry_task,
                 ));
             }
@@ -583,6 +601,7 @@ impl GenerationSchedule {
             return false;
         }
         if stage == StagedChunkEnum::Features
+            && !self.wanted.near_first
             && !Self::is_features_order_ready(&self.chunk_map, pos)
         {
             return false;
@@ -656,8 +675,7 @@ impl GenerationSchedule {
                 && !n.in_queue
             {
                 n.in_queue = true;
-                let priority =
-                    Self::calc_priority(&self.last_level, &self.last_high_priority, n.pos, n.stage);
+                let priority = Self::calc_priority(&self.last_level, &self.wanted, n);
                 self.queue.push(TaskHeapNode(priority, node_key));
             }
         }
@@ -670,7 +688,7 @@ impl GenerationSchedule {
         }
         self.changed = true;
         if let Some(high_priority) = new_data.1 {
-            self.last_high_priority = high_priority;
+            self.wanted.around = high_priority;
             self.queue_dirty = true;
         }
         let Some(new_level) = new_data.0 else {
@@ -755,7 +773,7 @@ impl GenerationSchedule {
                             &mut self.graph,
                             &mut self.queue,
                             &self.last_level,
-                            &self.last_high_priority,
+                            &self.wanted,
                             task,
                             pos,
                             &mut holder,
@@ -792,12 +810,7 @@ impl GenerationSchedule {
                     if node.in_degree == 0 && !node.in_queue {
                         node.in_queue = true;
                         self.queue.push(TaskHeapNode(
-                            Self::calc_priority(
-                                &new_level.1,
-                                &self.last_high_priority,
-                                pos,
-                                node.stage,
-                            ),
+                            Self::calc_priority(&new_level.1, &self.wanted, node),
                             task,
                         ));
                     }
@@ -813,7 +826,7 @@ impl GenerationSchedule {
                 &mut self.graph,
                 &mut self.queue,
                 &new_level.1,
-                &self.last_high_priority,
+                &self.wanted,
                 dep_task,
                 pos,
                 &mut holder,
@@ -1121,12 +1134,7 @@ impl GenerationSchedule {
                 node.in_degree -= 1;
                 if node.in_degree == 0 && !node.in_queue {
                     self.queue.push(TaskHeapNode(
-                        Self::calc_priority(
-                            &self.last_level,
-                            &self.last_high_priority,
-                            node.pos,
-                            node.stage,
-                        ),
+                        Self::calc_priority(&self.last_level, &self.wanted, node),
                         cur.to,
                     ));
                     node.in_queue = true;
@@ -1363,15 +1371,12 @@ impl GenerationSchedule {
                         let first_task = holder.tasks[StagedChunkEnum::None as usize + 1];
                         if let Some(node) = self.graph.nodes.get_mut(first_task) {
                             node.in_queue = true;
+                            let mut priority =
+                                Self::calc_priority(&self.last_level, &self.wanted, node);
+                            // Counts only without `near_first`: there `urgency` decides.
+                            priority.eff_level = priority.eff_level.saturating_sub(50);
+                            self.queue.push(TaskHeapNode(priority, first_task));
                         }
-                        let mut priority = Self::calc_priority(
-                            &self.last_level,
-                            &self.last_high_priority,
-                            pos,
-                            StagedChunkEnum::from(1),
-                        );
-                        priority.eff_level = priority.eff_level.saturating_sub(50);
-                        self.queue.push(TaskHeapNode(priority, first_task));
                     }
 
                     self.chunk_map.insert(pos, holder);
@@ -1409,6 +1414,13 @@ impl GenerationSchedule {
                 self.process_unload_queue();
                 self.save_all_chunk(true);
                 break;
+            }
+
+            let near_first = level.world_gen().any_order();
+            if self.wanted.near_first != near_first {
+                self.wanted.near_first = near_first;
+                self.queue_dirty = true;
+                self.check_waiting_tasks();
             }
 
             // 1. Get latest world state (player moves, etc)
@@ -1726,7 +1738,7 @@ impl GenerationSchedule {
                             &mut self.queue,
                             &self.chunk_map,
                             &self.last_level,
-                            &self.last_high_priority,
+                            &self.wanted,
                             &self.waiting_for_chunks,
                         )
                     } else {
