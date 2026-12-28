@@ -779,7 +779,7 @@ async fn island_seen_from(
         .all(|pos| level.loaded_chunks.contains_key(pos))
         || !changed
     {
-        if let Some(chunk) = level.loaded_chunks.get(&ChunkPos::new(0, 0)) {
+        if !changed && let Some(chunk) = level.loaded_chunks.get(&ChunkPos::new(0, 0)) {
             let lamp = Block::GLOWSTONE.default_state.id;
             for x in 0..16 {
                 chunk.section.set_block_absolute_y(x, 55, 0, lamp);
