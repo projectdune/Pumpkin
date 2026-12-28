@@ -1,16 +1,28 @@
 use super::*;
+use crate::chunk::format::LightContainer;
 use crate::chunk_system::dag::Node;
 use crate::chunk_system::dag::NodeKey;
+use crate::chunk_system::schedule::{TaskHeapNode, Wanted};
+use crate::generation::generator::{CustomChunkGenerator, WorldGenerator};
+use crate::generation::proto_chunk::ProtoChunk;
+use crate::generation::proto_chunk_test::stage_parity::TestBlockRegistry;
+use crate::level::Level;
+use pumpkin_config::world::LevelConfig;
+use pumpkin_data::dimension::Dimension;
+use pumpkin_data::{Block, BlockStateId};
 use slotmap::Key;
+use std::collections::BTreeMap;
 use std::collections::BinaryHeap;
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[test]
 fn ensure_dependency_chain_builds_multistage_chain() {
     let mut graph = DAG::default();
     let mut queue = BinaryHeap::new();
     let last_level: ChunkLevel = HashMapType::default();
-    let last_high_priority: Vec<ChunkPos> = Vec::new();
+    let wanted = Wanted::default();
 
     let chunk_pos = ChunkPos::new(0, 0);
 
@@ -29,7 +41,7 @@ fn ensure_dependency_chain_builds_multistage_chain() {
         &mut graph,
         &mut queue,
         &last_level,
-        &last_high_priority,
+        &wanted,
         dependency_task,
         chunk_pos,
         &mut holder,
@@ -70,7 +82,7 @@ fn ensure_dependency_chain_resumes_partial_chain() {
     let mut graph = DAG::default();
     let mut queue = BinaryHeap::new();
     let last_level: ChunkLevel = HashMapType::default();
-    let last_high_priority: Vec<ChunkPos> = Vec::new();
+    let wanted = Wanted::default();
 
     let chunk_pos = ChunkPos::new(0, 0);
     let dependency_task = graph
@@ -86,7 +98,7 @@ fn ensure_dependency_chain_resumes_partial_chain() {
         &mut graph,
         &mut queue,
         &last_level,
-        &last_high_priority,
+        &wanted,
         dependency_task,
         chunk_pos,
         &mut holder,
@@ -116,7 +128,7 @@ fn ensure_dependency_chain_does_nothing_if_already_met() {
     let mut graph = DAG::default();
     let mut queue = BinaryHeap::new();
     let last_level: ChunkLevel = HashMapType::default();
-    let last_high_priority: Vec<ChunkPos> = Vec::new();
+    let wanted = Wanted::default();
 
     let chunk_pos = ChunkPos::new(0, 0);
     let dependency_task = graph
@@ -132,7 +144,7 @@ fn ensure_dependency_chain_does_nothing_if_already_met() {
         &mut graph,
         &mut queue,
         &last_level,
-        &last_high_priority,
+        &wanted,
         dependency_task,
         chunk_pos,
         &mut holder,
@@ -154,7 +166,7 @@ fn ensure_dependency_chain_respects_occupied_lock() {
     let mut graph = DAG::default();
     let mut queue = BinaryHeap::new();
     let last_level: ChunkLevel = HashMapType::default();
-    let last_high_priority: Vec<ChunkPos> = Vec::new();
+    let wanted = Wanted::default();
 
     let chunk_pos = ChunkPos::new(0, 0);
     let dependency_task = graph
@@ -177,7 +189,7 @@ fn ensure_dependency_chain_respects_occupied_lock() {
         &mut graph,
         &mut queue,
         &last_level,
-        &last_high_priority,
+        &wanted,
         dependency_task,
         chunk_pos,
         &mut holder,
@@ -206,7 +218,7 @@ fn ensure_dependency_chain_early_return_skips_edge() {
     let mut graph = DAG::default();
     let mut queue = BinaryHeap::new();
     let last_level = HashMapType::default();
-    let last_high_priority = Vec::new();
+    let wanted = Wanted::default();
 
     let dependency_task = graph
         .nodes
@@ -224,7 +236,7 @@ fn ensure_dependency_chain_early_return_skips_edge() {
         &mut graph,
         &mut queue,
         &last_level,
-        &last_high_priority,
+        &wanted,
         dependency_task,
         ChunkPos::new(0, 0),
         &mut holder,
@@ -505,4 +517,198 @@ fn features_task_waits_for_higher_priority_overlapping_features_neighbor() {
     assert!(GenerationSchedule::is_features_order_ready(
         &chunk_map, later_pos,
     ));
+}
+
+/// Which of these tasks a world runs first: (chunk, its level, stage, seconds since it was asked for).
+fn first_of(
+    near_first: bool,
+    tasks: &[(ChunkPos, i8, StagedChunkEnum, u32)],
+) -> (ChunkPos, StagedChunkEnum) {
+    let wanted = Wanted {
+        near_first,
+        ..Default::default()
+    };
+    let levels: ChunkLevel = tasks.iter().map(|t| (t.0, t.1)).collect();
+    let mut graph = DAG::default();
+    let mut queue = BinaryHeap::new();
+    for &(pos, _, stage, age) in tasks {
+        let mut node = Node::new(pos, stage);
+        node.asked = 1000 - age;
+        let priority = GenerationSchedule::calc_priority(&levels, &wanted, &node);
+        queue.push(TaskHeapNode(priority, graph.nodes.insert(node)));
+    }
+    let node = &graph.nodes[queue.pop().unwrap().node_key()];
+    (node.pos, node.stage)
+}
+
+#[test]
+fn near_chunks_are_finished_first_only_where_the_order_does_not_matter() {
+    let near = ChunkPos::new(20, 0);
+    let far = ChunkPos::new(-20, 0);
+    let tasks = [
+        (far, 40, StagedChunkEnum::Biomes, 0),
+        (near, 20, StagedChunkEnum::Biomes, 0),
+        (near, 20, StagedChunkEnum::Lighting, 0),
+    ];
+    assert_eq!(first_of(true, &tasks), (near, StagedChunkEnum::Lighting));
+    assert_eq!(first_of(false, &tasks), (far, StagedChunkEnum::Biomes));
+}
+
+#[test]
+fn far_chunks_get_their_turn_while_players_keep_asking_for_near_ones() {
+    let near = ChunkPos::new(20, 0);
+    let far = ChunkPos::new(-20, 0);
+    let after = |seconds| {
+        first_of(
+            true,
+            &[
+                (far, 42, StagedChunkEnum::Biomes, seconds),
+                (near, 18, StagedChunkEnum::Biomes, 0),
+            ],
+        )
+        .0
+    };
+    assert_eq!(after(5), near);
+    assert_eq!(after(25), far);
+}
+
+/// An island that reaches over chunk borders, with lamps and roofs near them, as a plugin builds it:
+/// every chunk on its own.
+struct Island {
+    any_order: bool,
+}
+
+impl CustomChunkGenerator for Island {
+    fn dimension(&self) -> &Dimension {
+        &Dimension::THE_END
+    }
+
+    fn seed(&self) -> u64 {
+        0
+    }
+
+    fn any_order(&self) -> bool {
+        self.any_order
+    }
+
+    fn step_to_noise(&self, chunk: &mut ProtoChunk) {
+        for x in chunk.x * 16..chunk.x * 16 + 16 {
+            for z in chunk.z * 16..chunk.z * 16 + 16 {
+                let edge = 40 + (x * 7 + z * 13).rem_euclid(5);
+                if x * x + z * z > edge * edge {
+                    continue;
+                }
+                for y in 50..60 {
+                    chunk.set_block_state(x, y, z, Block::STONE.default_state);
+                }
+                // Tunnels open to the island's edge, a roof, and lamps on both sides of the borders.
+                if z.rem_euclid(11) < 3 {
+                    for y in 53..56 {
+                        chunk.set_block_state(x, y, z, Block::AIR.default_state);
+                    }
+                }
+                if x.rem_euclid(24) < 13 {
+                    chunk.set_block_state(x, 66, z, Block::STONE.default_state);
+                }
+                if x.rem_euclid(15) == 0 && z.rem_euclid(11) == 1 {
+                    chunk.set_block_state(x, 53, z, Block::GLOWSTONE.default_state);
+                }
+            }
+        }
+        chunk.stage = StagedChunkEnum::Noise;
+    }
+}
+
+type Light = Vec<Vec<u8>>;
+
+/// The blocks and light of all chunks in view of players who come to these places, 150 ms apart.
+async fn island_seen_from(
+    any_order: bool,
+    players: &[ChunkPos],
+) -> BTreeMap<(i32, i32), (Vec<BlockStateId>, Light, Light)> {
+    const VIEW: i32 = 6;
+    let folder = tempfile::TempDir::new().unwrap();
+    let level = Level::from_root_folder(
+        &LevelConfig::default(),
+        folder.path().to_path_buf(),
+        0,
+        Dimension::THE_END,
+    );
+    level
+        .world_portal
+        .store(Arc::new(Some(Arc::new(TestBlockRegistry))));
+    level.set_world_gen(Arc::new(WorldGenerator::Custom(Arc::new(Island {
+        any_order,
+    }))));
+    for &player in players {
+        {
+            let mut loading = level.chunk_loading.lock().unwrap();
+            loading.add_ticket(
+                player,
+                ChunkLoading::get_level_from_view_distance(VIEW as u8),
+            );
+            loading.send_change();
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    // Every player can see chunks up to -4..=4, which is one more than the island has.
+    let wanted: Vec<_> = (-4..=4)
+        .flat_map(|x| (-4..=4).map(move |z| ChunkPos::new(x, z)))
+        .collect();
+    let started = Instant::now();
+    while !wanted
+        .iter()
+        .all(|pos| level.loaded_chunks.contains_key(pos))
+    {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let bytes = |sections: &[LightContainer]| -> Light {
+        sections
+            .iter()
+            .map(|section| {
+                (0..4096)
+                    .map(|i| section.get(i & 15, i >> 8, (i >> 4) & 15))
+                    .collect()
+            })
+            .collect()
+    };
+    let seen = wanted
+        .iter()
+        .map(|pos| {
+            let chunk = level.loaded_chunks.get(pos).unwrap().clone();
+            let light = chunk.light_engine.lock().unwrap();
+            let (sky, block) = (bytes(&light.sky_light), bytes(&light.block_light));
+            ((pos.x, pos.y), (chunk.section.dump_blocks(), sky, block))
+        })
+        .collect();
+    level.shutdown().await;
+    seen
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_island_is_the_same_whatever_order_its_chunks_are_made_in() {
+    let expected = island_seen_from(false, &[ChunkPos::new(0, 0)]).await;
+    let lit = |light: &Light| light.iter().flatten().any(|&level| level > 0 && level < 15);
+    assert!(expected.values().any(|(_, sky, _)| lit(sky)));
+    assert!(expected.values().any(|(_, _, block)| lit(block)));
+
+    let (east, north) = (ChunkPos::new(2, 0), ChunkPos::new(0, -2));
+    for players in [
+        &[ChunkPos::new(0, 0)][..],
+        &[east, north],
+        &[north, ChunkPos::new(-2, 1), east],
+    ] {
+        let seen = island_seen_from(true, players).await;
+        for (pos, (blocks, sky, block)) in &expected {
+            let (seen_blocks, seen_sky, seen_block) = &seen[pos];
+            assert!(blocks == seen_blocks, "blocks of {pos:?} from {players:?}");
+            assert!(sky == seen_sky, "sky light of {pos:?} from {players:?}");
+            assert!(
+                block == seen_block,
+                "lamps' light of {pos:?} from {players:?}"
+            );
+        }
+    }
 }

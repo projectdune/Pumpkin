@@ -1427,7 +1427,10 @@ impl pumpkin::plugin::world::HostWorldWithStore<PluginHostState> for HasSelf<Plu
             return Ok(Err(err));
         }
         let runtime = tokio::runtime::Handle::current();
-        let states = run_blocking(accessor, move || runtime.block_on(world.copy_states(origin, (size_x, size_y, size_z)))).await?;
+        let states = run_blocking(accessor, move || {
+            runtime.block_on(world.copy_states(origin, (size_x, size_y, size_z)))
+        })
+        .await?;
         Ok(Ok(states))
     }
 
@@ -2359,6 +2362,11 @@ impl pumpkin_world::generation::generator::CustomChunkGenerator for WasmChunkGen
 
     fn seed(&self) -> u64 {
         self.seed
+    }
+
+    fn any_order(&self) -> bool {
+        // Outside its area and in features the plugin isn't asked, and it builds one chunk at a time.
+        self.area.is_some()
     }
 
     fn step_to_biomes(&self, chunk: &mut pumpkin_world::ProtoChunk) {
