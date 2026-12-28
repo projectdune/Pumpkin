@@ -302,12 +302,6 @@ pub fn run_generation(
     // Run generation with panic catching
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if let Some(target) = empty_up_to {
-            assert!(
-                generator
-                    .built_area()
-                    .is_some_and(|area| !area.is_near(pos)),
-                "the world got another generator"
-            );
             cache.advance_empty(target, generator, portal_ref, &level.lighting_config);
         } else {
             cache.advance(stage, generator, portal_ref, &level.lighting_config);

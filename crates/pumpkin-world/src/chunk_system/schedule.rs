@@ -592,8 +592,8 @@ impl GenerationSchedule {
     }
 
     /// Whether a chunk can get all its stages up to `target` at once (`Cache::advance_empty`):
-    /// there is nothing in it or next to it, neither from the generator nor from disk. `None`
-    /// while it isn't known yet what was on disk.
+    /// there is nothing in it or next to it, neither from the generator, nor from disk, nor from
+    /// a player who already built in a finished chunk. `None` while that isn't known yet.
     pub(crate) fn is_empty_up_to(
         chunk_map: &HashMapType<ChunkPos, ChunkHolder>,
         built_area: Option<ChunkArea>,
@@ -617,6 +617,14 @@ impl GenerationSchedule {
                 if holder.current_stage != StagedChunkEnum::None {
                     if !holder.fresh {
                         return Some(false);
+                    }
+                    if holder.current_stage == StagedChunkEnum::Full {
+                        match &holder.chunk {
+                            Some(Chunk::Level(chunk)) if chunk.section.is_untouched_air() => {}
+                            Some(_) => return Some(false),
+                            // Another chunk's job has it.
+                            None => known = false,
+                        }
                     }
                 } else if holder.target_stage.max(holder.dependency_stage) == StagedChunkEnum::None
                 {
@@ -1527,6 +1535,13 @@ impl GenerationSchedule {
                     break 'out2;
                 }
 
+                let generator = level.world_gen();
+                if generator.built_area() != self.built_area {
+                    // The world got another generator: the loop starts over with that one.
+                    self.queue.push(task);
+                    break 'out2;
+                }
+
                 // Briefly check for high-priority results or world changes to avoid stalling
                 while let Ok((pos, data)) = self.recv_chunk.try_recv() {
                     self.receive_chunk(pos, data);
@@ -1753,9 +1768,11 @@ impl GenerationSchedule {
                         let send_chunk = self.send_chunk.clone();
                         let level = level.clone();
 
+                        // An empty chunk's job is right only with the generator that leaves it empty.
+                        let fixed = empty_up_to.map(|_| generator);
                         let generator_of = level.clone();
                         spawn_generation(
-                            move || generator_of.world_gen(),
+                            move || fixed.clone().unwrap_or_else(|| generator_of.world_gen()),
                             move |generator| {
                                 let result = crate::chunk_system::worker_logic::run_generation(
                                     pos,

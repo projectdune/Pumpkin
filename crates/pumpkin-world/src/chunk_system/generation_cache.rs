@@ -599,7 +599,8 @@ impl Cache {
         self.surface_biomes = Some(Box::new(neighborhood));
     }
     /// All stages up to `target` for a chunk that stays empty, as do the ones next to it. It then
-    /// needs no other chunks, not even for its light.
+    /// needs no other chunks, not even for its light: open sky from top to bottom, which the
+    /// normal steps store in every dimension.
     pub fn advance_empty(
         &mut self,
         target: StagedChunkEnum,

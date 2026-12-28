@@ -1,4 +1,5 @@
 use super::*;
+use crate::chunk::ChunkData;
 use crate::chunk::format::LightContainer;
 use crate::chunk_system::dag::Node;
 use crate::chunk_system::dag::NodeKey;
@@ -576,6 +577,7 @@ fn far_chunks_get_their_turn_while_players_keep_asking_for_near_ones() {
 /// every chunk on its own.
 struct Island {
     order: Order,
+    dimension: Dimension,
     /// How many chunks were made in one job.
     at_once: Arc<AtomicUsize>,
 }
@@ -586,6 +588,8 @@ enum Order {
     NearFirst,
     /// `NearFirst`, and the generator tells which chunks it builds in.
     NearFirstInArea,
+    /// The generator is replaced all the time by one with another order.
+    Changing,
 }
 
 const ISLAND: ChunkArea = ChunkArea {
@@ -595,7 +599,7 @@ const ISLAND: ChunkArea = ChunkArea {
 
 impl CustomChunkGenerator for Island {
     fn dimension(&self) -> &Dimension {
-        &Dimension::THE_END
+        &self.dimension
     }
 
     fn seed(&self) -> u64 {
@@ -661,6 +665,7 @@ struct Seen {
 /// made in one job.
 async fn island_seen_from(
     order: Order,
+    dimension: Dimension,
     players: &[ChunkPos],
 ) -> (BTreeMap<(i32, i32), Seen>, usize) {
     const VIEW: i32 = 8;
@@ -670,15 +675,23 @@ async fn island_seen_from(
         &LevelConfig::default(),
         folder.path().to_path_buf(),
         0,
-        Dimension::THE_END,
+        dimension.clone(),
     );
     level
         .world_portal
         .store(Arc::new(Some(Arc::new(TestBlockRegistry))));
-    level.set_world_gen(Arc::new(WorldGenerator::Custom(Arc::new(Island {
-        order,
-        at_once: at_once.clone(),
-    }))));
+    let set_order = |order| {
+        level.set_world_gen(Arc::new(WorldGenerator::Custom(Arc::new(Island {
+            order,
+            dimension: dimension.clone(),
+            at_once: at_once.clone(),
+        }))));
+    };
+    set_order(if order == Order::Changing {
+        Order::NearFirstInArea
+    } else {
+        order
+    });
     for &player in players {
         {
             let mut loading = level.chunk_loading.lock().unwrap();
@@ -688,7 +701,14 @@ async fn island_seen_from(
             );
             loading.send_change();
         }
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        if order == Order::Changing {
+            for i in 0..75 {
+                set_order([Order::NearFirst, Order::NearFirstInArea, Order::ByStage][i % 3]);
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        } else {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
     }
 
     // Every player can see chunks up to -6..=6, which is three more than the island has.
@@ -739,7 +759,17 @@ async fn island_seen_from(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_island_is_the_same_whatever_order_its_chunks_are_made_in() {
-    let (expected, at_once) = island_seen_from(Order::ByStage, &[ChunkPos::new(0, 0)]).await;
+    the_same_whatever_order(Dimension::THE_END).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_island_without_a_sky_is_the_same_whatever_order_its_chunks_are_made_in() {
+    the_same_whatever_order(Dimension::THE_NETHER).await;
+}
+
+async fn the_same_whatever_order(dimension: Dimension) {
+    let (expected, at_once) =
+        island_seen_from(Order::ByStage, dimension.clone(), &[ChunkPos::new(0, 0)]).await;
     assert_eq!(at_once, 0);
     let lit = |light: &Light| light.iter().flatten().any(|&level| level > 0 && level < 15);
     assert!(expected.values().any(|seen| lit(&seen.sky)));
@@ -751,8 +781,8 @@ async fn an_island_is_the_same_whatever_order_its_chunks_are_made_in() {
         &[east, north],
         &[north, ChunkPos::new(-2, 1), east],
     ] {
-        for order in [Order::NearFirst, Order::NearFirstInArea] {
-            let (seen, at_once) = island_seen_from(order, players).await;
+        for order in [Order::NearFirst, Order::NearFirstInArea, Order::Changing] {
+            let (seen, at_once) = island_seen_from(order, dimension.clone(), players).await;
             let at = |pos: &(i32, i32)| format!("of {pos:?} from {players:?}, {order:?}");
             for (pos, expected) in &expected {
                 let seen = &seen[pos];
@@ -765,10 +795,12 @@ async fn an_island_is_the_same_whatever_order_its_chunks_are_made_in() {
             let empty = expected
                 .keys()
                 .filter(|(x, z)| !ISLAND.is_near(ChunkPos::new(*x, *z)));
-            if order == Order::NearFirstInArea {
-                assert!(at_once >= empty.count(), "{at_once} in one job");
-            } else {
-                assert_eq!(at_once, 0);
+            match order {
+                Order::NearFirstInArea => {
+                    assert!(at_once >= empty.count(), "{at_once} in one job");
+                }
+                Order::Changing => {}
+                Order::ByStage | Order::NearFirst => assert_eq!(at_once, 0),
             }
         }
     }
@@ -806,6 +838,16 @@ fn only_chunks_with_nothing_in_or_next_to_them_are_made_at_once() {
         empty(&chunks, Some(ISLAND), StagedChunkEnum::Carvers),
         Some(true)
     );
+    // It is finished: a player may have built there since.
+    let finished = ChunkData::empty_sync(neighbor.x, neighbor.y);
+    let holder = chunks.get_mut(&neighbor).unwrap();
+    holder.current_stage = full;
+    assert_eq!(empty(&chunks, Some(ISLAND), full), None);
+    chunks.get_mut(&neighbor).unwrap().chunk = Some(Chunk::Level(finished.clone()));
+    assert_eq!(empty(&chunks, Some(ISLAND), full), Some(true));
+    let lamp = Block::GLOWSTONE.default_state.id;
+    finished.section.set_block_absolute_y(0, 64, 0, lamp);
+    assert_eq!(empty(&chunks, Some(ISLAND), full), Some(false));
     // It was saved before, so it can hold anything.
     let saved = chunks.get_mut(&neighbor).unwrap();
     (saved.current_stage, saved.fresh) = (full, false);

@@ -133,6 +133,16 @@ impl RandomTickSectionCache {
 }
 
 impl ChunkSections {
+    /// Whether there is nothing but air, and nothing else has been here since the chunk was made.
+    #[must_use]
+    pub fn is_untouched_air(&self) -> bool {
+        self.block_sections
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .all(|section| matches!(section, BlockPalette::Homogeneous(BlockStateId::AIR)))
+    }
+
     #[cfg(test)]
     #[must_use]
     pub fn dump_blocks(&self) -> Vec<BlockStateId> {
