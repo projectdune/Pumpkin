@@ -503,7 +503,9 @@ mod tests {
     use super::*;
     use crate::net::java::chunk_data::light_of_sections;
     use pumpkin_data::Block;
+    use pumpkin_nbt::compound::NbtCompound;
     use pumpkin_protocol::codec::bit_set::BitSet;
+    use pumpkin_util::math::position::BlockPos;
     use pumpkin_world::chunk::format::LightContainer;
 
     #[test]
@@ -636,6 +638,15 @@ mod tests {
             !sender.take_back(pos, Some(&chunk)),
             "a change was announced after it left the view"
         );
+
+        sender.mark_sent_out_of_band(pos);
+        assert!(sender.keep_chunk(pos, &chunk));
+        chunk
+            .pending_block_entities
+            .lock()
+            .unwrap()
+            .insert(BlockPos::new(49, 64, -31), NbtCompound::default());
+        assert!(!sender.take_back(pos, Some(&chunk)), "a sign changed");
 
         sender.mark_sent_out_of_band(pos);
         assert!(sender.keep_chunk(pos, &chunk));

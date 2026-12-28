@@ -6880,18 +6880,14 @@ impl World {
         let block_pos = block_entity.get_position();
         let chunk_pos = block_pos.chunk_position();
         let block_entity_nbt = block_entity.chunk_data_nbt();
-        let entity_id = block_entity.resource_location().to_string();
+
+        self.block_entities
+            .entry(chunk_pos)
+            .or_default()
+            .insert(block_pos, block_entity.clone());
 
         if let Some(nbt) = &block_entity_nbt {
-            let bytes = pumpkin_nbt::Nbt::from(nbt.clone()).write_unnamed();
-            self.broadcast_to_chunk(
-                chunk_pos,
-                &CBlockEntityData::new(
-                    block_entity.get_position(),
-                    VarInt(block_entity.get_id() as i32),
-                    bytes.as_ref().into(),
-                ),
-            );
+            self.keep_and_send_block_entity(&block_entity, nbt);
         }
 
         let state = self.get_block_state(&block_pos);
@@ -6901,23 +6897,35 @@ impl World {
             self.broadcast_to_chunk_bedrock(chunk_pos, &CBlockActorData::new(block_pos, data));
         }
 
-        self.block_entities
-            .entry(chunk_pos)
-            .or_default()
-            .insert(block_pos, block_entity);
-
-        if let Some(nbt) = block_entity_nbt {
-            let mut full_nbt = nbt;
-            full_nbt.put_string("id", entity_id);
-            full_nbt.put_int("x", block_pos.0.x);
-            full_nbt.put_int("y", block_pos.0.y);
-            full_nbt.put_int("z", block_pos.0.z);
-            self.add_block_entity_nbt(block_pos, &full_nbt);
-        }
-
         self.level.read_chunk_sync(&chunk_pos, |chunk| {
             chunk.mark_dirty(true);
         });
+    }
+
+    /// Puts what clients see of a block entity into its chunk, then sends it to whoever has the
+    /// chunk in view. In this order, and counted as a change again afterwards, a player who leaves
+    /// the chunk or comes back meanwhile gets it either way.
+    fn keep_and_send_block_entity(&self, block_entity: &Arc<dyn BlockEntity>, nbt: &NbtCompound) {
+        let block_pos = block_entity.get_position();
+        let chunk_pos = block_pos.chunk_position();
+        let mut full_nbt = nbt.clone();
+        full_nbt.put_string("id", block_entity.resource_location().to_string());
+        full_nbt.put_int("x", block_pos.0.x);
+        full_nbt.put_int("y", block_pos.0.y);
+        full_nbt.put_int("z", block_pos.0.z);
+        self.add_block_entity_nbt(block_pos, &full_nbt);
+
+        let bytes = pumpkin_nbt::Nbt::from(nbt.clone()).write_unnamed();
+        self.broadcast_to_chunk(
+            chunk_pos,
+            &CBlockEntityData::new(
+                block_pos,
+                VarInt(block_entity.get_id() as i32),
+                bytes.as_ref().into(),
+            ),
+        );
+        self.level
+            .read_chunk_sync(&chunk_pos, |chunk| chunk.changes_sent());
     }
 
     pub fn add_block_entity_nbt(&self, block_pos: BlockPos, nbt: &NbtCompound) {
@@ -7000,25 +7008,9 @@ impl World {
     pub fn update_block_entity(&self, block_entity: &Arc<dyn BlockEntity>) {
         let block_pos = block_entity.get_position();
         let chunk_pos = block_pos.chunk_position();
-        let block_entity_nbt = block_entity.chunk_data_nbt();
 
-        if let Some(nbt) = &block_entity_nbt {
-            let bytes = pumpkin_nbt::Nbt::from(nbt.clone()).write_unnamed();
-            self.broadcast_to_chunk(
-                chunk_pos,
-                &CBlockEntityData::new(
-                    block_entity.get_position(),
-                    VarInt(block_entity.get_id() as i32),
-                    bytes.as_ref().into(),
-                ),
-            );
-            let mut full_nbt = nbt.clone();
-            full_nbt.put_string("id", block_entity.resource_location().to_string());
-            let pos = block_entity.get_position();
-            full_nbt.put_int("x", pos.0.x);
-            full_nbt.put_int("y", pos.0.y);
-            full_nbt.put_int("z", pos.0.z);
-            self.add_block_entity_nbt(block_pos, &full_nbt);
+        if let Some(nbt) = block_entity.chunk_data_nbt() {
+            self.keep_and_send_block_entity(block_entity, &nbt);
         }
 
         let state = self.get_block_state(&block_pos);

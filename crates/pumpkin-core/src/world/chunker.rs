@@ -173,13 +173,16 @@ pub fn update_position(player: &Arc<Player>) {
     drop(held_tickets);
 
     let kept_distance = match player.client.as_ref() {
-        ClientPlatform::Java(_) => world.server.upgrade().map(|server| {
-            kept_distance(
-                view_distance,
-                server.advanced_config.networking.java.view_distance,
-            )
-        }),
-        ClientPlatform::Bedrock(_) => None,
+        ClientPlatform::Java(client) if !client.is_geyser() => {
+            world.server.upgrade().map(|server| {
+                kept_distance(
+                    view_distance,
+                    server.advanced_config.networking.java.view_distance,
+                )
+            })
+        }
+        // Bedrock clients drop chunks by a rule of their own.
+        _ => None,
     };
     let stays = |pos: &Vector2<i32>| {
         kept_distance.is_some_and(|kept| is_within_chebyshev_distance(new_chunk_center, *pos, kept))
