@@ -20,7 +20,7 @@ use rustc_hash::FxHashMap;
 
 use std::sync::Arc;
 
-use crate::chunk_system::StagedChunkEnum;
+use crate::chunk_system::{ChunkPos, StagedChunkEnum};
 use crate::generation::proto_chunk::ProtoChunk;
 
 pub mod flat;
@@ -78,8 +78,33 @@ pub trait CustomChunkGenerator: Send + Sync {
         false
     }
 
+    /// The chunks this generator builds in, if it leaves all others empty. Only used together
+    /// with `any_order`.
+    fn built_area(&self) -> Option<ChunkArea> {
+        None
+    }
+
     fn set_structure_starts(&self, _chunk: &mut ProtoChunk) {}
     fn set_structure_references(&self, _chunk: &mut ProtoChunk) {}
+}
+
+/// A rectangle of chunks, both corners included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkArea {
+    pub min: ChunkPos,
+    pub max: ChunkPos,
+}
+
+impl ChunkArea {
+    /// Whether the chunk or one next to it is in the area. Nothing built in the area changes the
+    /// chunks further away: light reaches less than a chunk.
+    #[must_use]
+    pub const fn is_near(&self, pos: ChunkPos) -> bool {
+        self.min.x - 1 <= pos.x
+            && pos.x <= self.max.x + 1
+            && self.min.y - 1 <= pos.y
+            && pos.y <= self.max.y + 1
+    }
 }
 
 pub enum WorldGenerator {
@@ -113,6 +138,16 @@ impl WorldGenerator {
         match self {
             Self::Noise(_) | Self::Flat(_) => false,
             Self::Custom(custom_gen) => custom_gen.any_order(),
+        }
+    }
+
+    /// The chunks something is built in, if all others are empty and don't depend on them. See
+    /// `CustomChunkGenerator::built_area`.
+    #[must_use]
+    pub fn built_area(&self) -> Option<ChunkArea> {
+        match self {
+            Self::Custom(custom_gen) if custom_gen.any_order() => custom_gen.built_area(),
+            _ => None,
         }
     }
 

@@ -1,6 +1,7 @@
 use super::chunk_state::{Chunk, StagedChunkEnum};
 use crate::ProtoChunk;
 use crate::chunk::ChunkHeightmapType;
+use crate::chunk::format::LightContainer;
 use crate::generation::biome_coords;
 use crate::generation::generator;
 use crate::generation::height_limit::HeightLimitView;
@@ -597,6 +598,30 @@ impl Cache {
         }
         self.surface_biomes = Some(Box::new(neighborhood));
     }
+    /// All stages up to `target` for a chunk that stays empty, as do the ones next to it. It then
+    /// needs no other chunks, not even for its light.
+    pub fn advance_empty(
+        &mut self,
+        target: StagedChunkEnum,
+        generator: &generator::WorldGenerator,
+        block_registry: &dyn WorldPortalExt,
+        lighting_config: &LightingEngineConfig,
+    ) {
+        debug_assert_eq!(self.size, 1);
+        for stage in self.chunks[0].get_stage_id() + 1..=target as u8 {
+            let stage = StagedChunkEnum::from(stage);
+            if stage == StagedChunkEnum::Lighting {
+                let chunk = self.chunks[0].get_proto_chunk_mut();
+                if *lighting_config == LightingEngineConfig::Default {
+                    chunk.light.sky_light.fill(LightContainer::new_filled(15));
+                }
+                chunk.stage = stage;
+            } else {
+                self.advance(stage, generator, block_registry, lighting_config);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     pub fn advance(
         &mut self,

@@ -2341,6 +2341,15 @@ impl pumpkin_world::generation::generator::CustomChunkGenerator for WasmChunkGen
         self.area.is_some()
     }
 
+    fn built_area(&self) -> Option<pumpkin_world::generation::generator::ChunkArea> {
+        let chunk = |x: i32, z: i32| pumpkin_world::chunk_system::ChunkPos::new(x >> 4, z >> 4);
+        let area = self.area.as_ref()?;
+        Some(pumpkin_world::generation::generator::ChunkArea {
+            min: chunk(area.min_x, area.min_z),
+            max: chunk(area.max_x, area.max_z),
+        })
+    }
+
     fn step_to_biomes(&self, chunk: &mut pumpkin_world::ProtoChunk) {
         if let Some(area) = &self.area {
             chunk.flat_biome_map.fill(area.biome as u8);

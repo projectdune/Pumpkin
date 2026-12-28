@@ -9,7 +9,7 @@ use super::{
     LevelChannel,
 };
 use crate::chunk::io::Dirtiable;
-use crate::generation::generator::WorldGenerator;
+use crate::generation::generator::{ChunkArea, WorldGenerator};
 use crate::level::{Level, LoadedChunkChange, LoadedChunks, SyncChunk};
 use pumpkin_config::lighting::LightingEngineConfig;
 use slotmap::Key;
@@ -135,6 +135,8 @@ pub struct GenerationSchedule {
 
     last_level: ChunkLevel,
     wanted: Wanted,
+    /// See `WorldGenerator::built_area`.
+    built_area: Option<ChunkArea>,
     send_level: Arc<LevelChannel>,
 
     public_chunk_map: Arc<LoadedChunks>,
@@ -227,6 +229,7 @@ impl GenerationSchedule {
                     graph: DAG::default(),
                     last_level: ChunkLevel::default(),
                     wanted: Wanted::default(),
+                    built_area: None,
                     send_level: level_channel,
                     public_chunk_map: level_sched.loaded_chunks.clone(),
                     loaded_chunk_changes: level_sched.loaded_chunk_changes.clone(),
@@ -588,7 +591,55 @@ impl GenerationSchedule {
         true
     }
 
+    /// Whether a chunk can get all its stages up to `target` at once (`Cache::advance_empty`):
+    /// there is nothing in it or next to it, neither from the generator nor from disk. `None`
+    /// while it isn't known yet what was on disk.
+    pub(crate) fn is_empty_up_to(
+        chunk_map: &HashMapType<ChunkPos, ChunkHolder>,
+        built_area: Option<ChunkArea>,
+        pos: ChunkPos,
+        target: StagedChunkEnum,
+    ) -> Option<bool> {
+        if built_area.is_none_or(|area| area.is_near(pos))
+            || !chunk_map.get(&pos).is_some_and(|holder| holder.fresh)
+        {
+            return Some(false);
+        }
+        if target < StagedChunkEnum::Lighting {
+            return Some(true);
+        }
+        let mut known = true;
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                let Some(holder) = chunk_map.get(&pos.add_raw(dx, dz)) else {
+                    return Some(false);
+                };
+                if holder.current_stage != StagedChunkEnum::None {
+                    if !holder.fresh {
+                        return Some(false);
+                    }
+                } else if holder.target_stage.max(holder.dependency_stage) == StagedChunkEnum::None
+                {
+                    // Nothing loads it.
+                    return Some(false);
+                } else {
+                    known = false;
+                }
+            }
+        }
+        known.then_some(true)
+    }
+
     fn is_task_ready(&self, pos: ChunkPos, stage: StagedChunkEnum) -> bool {
+        let Some(holder) = self.chunk_map.get(&pos) else {
+            return false;
+        };
+        let target = holder.target_stage.max(holder.dependency_stage);
+        match Self::is_empty_up_to(&self.chunk_map, self.built_area, pos, target) {
+            Some(true) => return holder.chunk.is_some(),
+            Some(false) => {}
+            None => return false,
+        }
         let read_radius = stage.get_read_radius();
         let chunks_present = (-read_radius..=read_radius).all(|dx| {
             (-read_radius..=read_radius).all(|dy| {
@@ -1174,6 +1225,7 @@ impl GenerationSchedule {
                 let stage = StagedChunkEnum::from(chunk.get_stage_id());
                 self.drop_satisfied_tasks(&mut holder, stage);
                 holder.current_stage = stage;
+                holder.fresh = stage == StagedChunkEnum::Empty;
                 debug_assert!(self.graph.nodes.contains_key(holder.occupied));
                 self.drop_node(holder.occupied);
                 holder.occupied = NodeKey::null();
@@ -1223,7 +1275,10 @@ impl GenerationSchedule {
                                 self.chunk_map.remove(&new_pos).expect("holder exists");
                             let stage = StagedChunkEnum::Full;
                             if new_pos == pos {
-                                if holder.current_stage != StagedChunkEnum::Spawn {
+                                let from_any_stage =
+                                    self.built_area.is_some_and(|area| !area.is_near(pos));
+                                if holder.current_stage != StagedChunkEnum::Spawn && !from_any_stage
+                                {
                                     warn!(
                                         "receive_chunk(Level): holder at {:?} for pos {:?} expected {:?}; aligning",
                                         holder.current_stage,
@@ -1416,9 +1471,12 @@ impl GenerationSchedule {
                 break;
             }
 
-            let near_first = level.world_gen().any_order();
-            if self.wanted.near_first != near_first {
+            let generator = level.world_gen();
+            let (near_first, built_area) = (generator.any_order(), generator.built_area());
+            drop(generator);
+            if self.wanted.near_first != near_first || self.built_area != built_area {
                 self.wanted.near_first = near_first;
+                self.built_area = built_area;
                 self.queue_dirty = true;
                 self.check_waiting_tasks();
             }
@@ -1573,8 +1631,6 @@ impl GenerationSchedule {
                             break 'out2;
                         }
 
-                        let write_radius = node.stage.get_write_radius();
-
                         // Pre-validate that every chunk in the read area has its data present
                         // (and higher-priority overlapping Features tasks have finished)
                         // before we snapshot neighbors or swap the write area out.
@@ -1589,13 +1645,26 @@ impl GenerationSchedule {
                             continue;
                         }
 
+                        let empty_up_to = (Self::is_empty_up_to(
+                            &self.chunk_map,
+                            self.built_area,
+                            node.pos,
+                            effective_target,
+                        ) == Some(true))
+                        .then_some(effective_target);
+                        let write_radius = if empty_up_to.is_some() {
+                            0
+                        } else {
+                            node.stage.get_write_radius()
+                        };
+
                         let mut cache = Cache::new(
                             node.pos.x - write_radius,
                             node.pos.y - write_radius,
                             write_radius << 1 | 1,
                         );
 
-                        if node.stage == StagedChunkEnum::Surface {
+                        if node.stage == StagedChunkEnum::Surface && empty_up_to.is_none() {
                             let mut neighborhood =
                                 SurfaceBiomeNeighborhood::new(node.pos.x, node.pos.y);
                             for dx in -1..=1 {
@@ -1689,7 +1758,12 @@ impl GenerationSchedule {
                             move || generator_of.world_gen(),
                             move |generator| {
                                 let result = crate::chunk_system::worker_logic::run_generation(
-                                    pos, cache, stage, &level, generator,
+                                    pos,
+                                    cache,
+                                    stage,
+                                    empty_up_to,
+                                    &level,
+                                    generator,
                                 );
                                 let _ = send_chunk.send((pos, result));
                             },

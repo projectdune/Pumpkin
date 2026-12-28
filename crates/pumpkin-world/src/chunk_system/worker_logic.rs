@@ -281,10 +281,12 @@ fn release_io(lock: &IOLock, positions: &[ChunkPos]) {
     lock.1.notify_waiters();
 }
 
+/// Brings a chunk to `stage`, or an empty one (`Cache::advance_empty`) to `empty_up_to` at once.
 pub fn run_generation(
     pos: ChunkPos,
     mut cache: Cache,
     stage: StagedChunkEnum,
+    empty_up_to: Option<StagedChunkEnum>,
     level: &Level,
     generator: &WorldGenerator,
 ) -> RecvChunk {
@@ -299,7 +301,17 @@ pub fn run_generation(
     };
     // Run generation with panic catching
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        cache.advance(stage, generator, portal_ref, &level.lighting_config);
+        if let Some(target) = empty_up_to {
+            assert!(
+                generator
+                    .built_area()
+                    .is_some_and(|area| !area.is_near(pos)),
+                "the world got another generator"
+            );
+            cache.advance_empty(target, generator, portal_ref, &level.lighting_config);
+        } else {
+            cache.advance(stage, generator, portal_ref, &level.lighting_config);
+        }
         cache // Return cache on success
     }));
 

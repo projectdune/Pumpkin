@@ -3,7 +3,7 @@ use crate::chunk::format::LightContainer;
 use crate::chunk_system::dag::Node;
 use crate::chunk_system::dag::NodeKey;
 use crate::chunk_system::schedule::{TaskHeapNode, Wanted};
-use crate::generation::generator::{CustomChunkGenerator, WorldGenerator};
+use crate::generation::generator::{ChunkArea, CustomChunkGenerator, WorldGenerator};
 use crate::generation::proto_chunk::ProtoChunk;
 use crate::generation::proto_chunk_test::stage_parity::TestBlockRegistry;
 use crate::level::Level;
@@ -14,6 +14,7 @@ use slotmap::Key;
 use std::collections::BTreeMap;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 #[test]
@@ -574,8 +575,23 @@ fn far_chunks_get_their_turn_while_players_keep_asking_for_near_ones() {
 /// An island that reaches over chunk borders, with lamps and roofs near them, as a plugin builds it:
 /// every chunk on its own.
 struct Island {
-    any_order: bool,
+    order: Order,
+    /// How many chunks were made in one job.
+    at_once: Arc<AtomicUsize>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Order {
+    ByStage,
+    NearFirst,
+    /// `NearFirst`, and the generator tells which chunks it builds in.
+    NearFirstInArea,
+}
+
+const ISLAND: ChunkArea = ChunkArea {
+    min: ChunkPos::new(-3, -3),
+    max: ChunkPos::new(2, 2),
+};
 
 impl CustomChunkGenerator for Island {
     fn dimension(&self) -> &Dimension {
@@ -587,7 +603,19 @@ impl CustomChunkGenerator for Island {
     }
 
     fn any_order(&self) -> bool {
-        self.any_order
+        self.order != Order::ByStage
+    }
+
+    fn built_area(&self) -> Option<ChunkArea> {
+        (self.order == Order::NearFirstInArea).then_some(ISLAND)
+    }
+
+    fn step_to_features(&self, cache: &mut Cache, _block_registry: &dyn WorldPortalExt) {
+        if cache.size == 1 {
+            self.at_once.fetch_add(1, Ordering::Relaxed);
+        }
+        let mid = ((cache.size * cache.size) >> 1) as usize;
+        cache.chunks[mid].get_proto_chunk_mut().stage = StagedChunkEnum::Features;
     }
 
     fn step_to_noise(&self, chunk: &mut ProtoChunk) {
@@ -620,12 +648,23 @@ impl CustomChunkGenerator for Island {
 
 type Light = Vec<Vec<u8>>;
 
-/// The blocks and light of all chunks in view of players who come to these places, 150 ms apart.
+#[derive(PartialEq)]
+struct Seen {
+    blocks: Vec<BlockStateId>,
+    sky: Light,
+    lamps: Light,
+    /// Heightmaps, biomes and what is saved with the chunk.
+    rest: String,
+}
+
+/// All chunks in view of players who come to these places, 150 ms apart, and how many chunks were
+/// made in one job.
 async fn island_seen_from(
-    any_order: bool,
+    order: Order,
     players: &[ChunkPos],
-) -> BTreeMap<(i32, i32), (Vec<BlockStateId>, Light, Light)> {
-    const VIEW: i32 = 6;
+) -> (BTreeMap<(i32, i32), Seen>, usize) {
+    const VIEW: i32 = 8;
+    let at_once = Arc::new(AtomicUsize::new(0));
     let folder = tempfile::TempDir::new().unwrap();
     let level = Level::from_root_folder(
         &LevelConfig::default(),
@@ -637,7 +676,8 @@ async fn island_seen_from(
         .world_portal
         .store(Arc::new(Some(Arc::new(TestBlockRegistry))));
     level.set_world_gen(Arc::new(WorldGenerator::Custom(Arc::new(Island {
-        any_order,
+        order,
+        at_once: at_once.clone(),
     }))));
     for &player in players {
         {
@@ -651,9 +691,9 @@ async fn island_seen_from(
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
 
-    // Every player can see chunks up to -4..=4, which is one more than the island has.
-    let wanted: Vec<_> = (-4..=4)
-        .flat_map(|x| (-4..=4).map(move |z| ChunkPos::new(x, z)))
+    // Every player can see chunks up to -6..=6, which is three more than the island has.
+    let wanted: Vec<_> = (-6..=6)
+        .flat_map(|x| (-6..=6).map(move |z| ChunkPos::new(x, z)))
         .collect();
     let started = Instant::now();
     while !wanted
@@ -678,20 +718,32 @@ async fn island_seen_from(
         .map(|pos| {
             let chunk = level.loaded_chunks.get(pos).unwrap().clone();
             let light = chunk.light_engine.lock().unwrap();
-            let (sky, block) = (bytes(&light.sky_light), bytes(&light.block_light));
-            ((pos.x, pos.y), (chunk.section.dump_blocks(), sky, block))
+            let seen = Seen {
+                blocks: chunk.section.dump_blocks(),
+                sky: bytes(&light.sky_light),
+                lamps: bytes(&light.block_light),
+                rest: format!(
+                    "{:?} {:?} {:?} {:?}",
+                    chunk.heightmap.lock().unwrap(),
+                    chunk.section.dump_biomes(),
+                    chunk.status,
+                    chunk.light_populated,
+                ),
+            };
+            ((pos.x, pos.y), seen)
         })
         .collect();
     level.shutdown().await;
-    seen
+    (seen, at_once.load(Ordering::Relaxed))
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_island_is_the_same_whatever_order_its_chunks_are_made_in() {
-    let expected = island_seen_from(false, &[ChunkPos::new(0, 0)]).await;
+    let (expected, at_once) = island_seen_from(Order::ByStage, &[ChunkPos::new(0, 0)]).await;
+    assert_eq!(at_once, 0);
     let lit = |light: &Light| light.iter().flatten().any(|&level| level > 0 && level < 15);
-    assert!(expected.values().any(|(_, sky, _)| lit(sky)));
-    assert!(expected.values().any(|(_, _, block)| lit(block)));
+    assert!(expected.values().any(|seen| lit(&seen.sky)));
+    assert!(expected.values().any(|seen| lit(&seen.lamps)));
 
     let (east, north) = (ChunkPos::new(2, 0), ChunkPos::new(0, -2));
     for players in [
@@ -699,15 +751,65 @@ async fn an_island_is_the_same_whatever_order_its_chunks_are_made_in() {
         &[east, north],
         &[north, ChunkPos::new(-2, 1), east],
     ] {
-        let seen = island_seen_from(true, players).await;
-        for (pos, (blocks, sky, block)) in &expected {
-            let (seen_blocks, seen_sky, seen_block) = &seen[pos];
-            assert!(blocks == seen_blocks, "blocks of {pos:?} from {players:?}");
-            assert!(sky == seen_sky, "sky light of {pos:?} from {players:?}");
-            assert!(
-                block == seen_block,
-                "lamps' light of {pos:?} from {players:?}"
-            );
+        for order in [Order::NearFirst, Order::NearFirstInArea] {
+            let (seen, at_once) = island_seen_from(order, players).await;
+            let at = |pos: &(i32, i32)| format!("of {pos:?} from {players:?}, {order:?}");
+            for (pos, expected) in &expected {
+                let seen = &seen[pos];
+                assert!(expected.blocks == seen.blocks, "blocks {}", at(pos));
+                assert!(expected.sky == seen.sky, "sky light {}", at(pos));
+                assert!(expected.lamps == seen.lamps, "lamps' light {}", at(pos));
+                assert_eq!(expected.rest, seen.rest, "{}", at(pos));
+            }
+            // All in view but the island and the chunks next to it.
+            let empty = expected
+                .keys()
+                .filter(|(x, z)| !ISLAND.is_near(ChunkPos::new(*x, *z)));
+            if order == Order::NearFirstInArea {
+                assert!(at_once >= empty.count(), "{at_once} in one job");
+            } else {
+                assert_eq!(at_once, 0);
+            }
         }
     }
+}
+
+#[test]
+fn only_chunks_with_nothing_in_or_next_to_them_are_made_at_once() {
+    let far = ChunkPos::new(10, 0);
+    let around = || (-1..=1).flat_map(|x| (-1..=1).map(move |z| far.add_raw(x, z)));
+    let holder = || ChunkHolder {
+        target_stage: StagedChunkEnum::Full,
+        current_stage: StagedChunkEnum::Empty,
+        fresh: true,
+        ..Default::default()
+    };
+    let mut chunks: HashMapType<_, _> = around().map(|pos| (pos, holder())).collect();
+    let empty = |chunks: &HashMapType<_, _>, area, target| {
+        GenerationSchedule::is_empty_up_to(chunks, area, far, target)
+    };
+    let full = StagedChunkEnum::Full;
+
+    assert_eq!(empty(&chunks, Some(ISLAND), full), Some(true));
+    assert_eq!(empty(&chunks, None, full), Some(false));
+    let next_to_it = ChunkArea {
+        max: ChunkPos::new(9, 0),
+        ..ISLAND
+    };
+    assert_eq!(empty(&chunks, Some(next_to_it), full), Some(false));
+
+    // A chunk next to it isn't read from disk yet: only its light has to wait for that.
+    let neighbor = far.add_raw(1, 1);
+    chunks.get_mut(&neighbor).unwrap().current_stage = StagedChunkEnum::None;
+    assert_eq!(empty(&chunks, Some(ISLAND), full), None);
+    assert_eq!(
+        empty(&chunks, Some(ISLAND), StagedChunkEnum::Carvers),
+        Some(true)
+    );
+    // It was saved before, so it can hold anything.
+    let saved = chunks.get_mut(&neighbor).unwrap();
+    (saved.current_stage, saved.fresh) = (full, false);
+    assert_eq!(empty(&chunks, Some(ISLAND), full), Some(false));
+    chunks.remove(&neighbor);
+    assert_eq!(empty(&chunks, Some(ISLAND), full), Some(false));
 }

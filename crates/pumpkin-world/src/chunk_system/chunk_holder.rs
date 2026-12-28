@@ -14,6 +14,8 @@ pub struct ChunkHolder {
     pub occupied: NodeKey,
     pub occupied_by: EdgeKey,
     pub public: bool,
+    /// The chunk wasn't on disk: at first it holds only what the generator puts there.
+    pub fresh: bool,
     pub tasks: [NodeKey; StagedChunkEnum::COUNT],
 }
 
@@ -27,6 +29,7 @@ impl Default for ChunkHolder {
             occupied: NodeKey::null(),
             occupied_by: EdgeKey::null(),
             public: false,
+            fresh: false,
             tasks: [NodeKey::null(); StagedChunkEnum::COUNT],
         }
     }
