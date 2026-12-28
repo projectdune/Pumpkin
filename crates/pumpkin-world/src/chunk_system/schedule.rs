@@ -956,12 +956,8 @@ impl GenerationSchedule {
             holder.dependency_stage = new_dependency;
 
             let effective_target = holder.target_stage.max(new_dependency);
-            for i in (effective_target as usize + 1)..StagedChunkEnum::COUNT {
-                let task = holder.tasks[i];
-                if !task.is_null() {
-                    nodes_to_drop.push(task);
-                }
-            }
+            let above = &holder.tasks[effective_target as usize + 1..];
+            nodes_to_drop.extend(above.iter().filter(|task| !task.is_null()));
             if effective_target == StagedChunkEnum::None {
                 newly_unused.push(*pos);
             }
@@ -2186,8 +2182,9 @@ mod tests {
             ));
             if stage == StagedChunkEnum::Empty {
                 let holder = &schedule.chunk_map[&pos];
-                for i in 1..=holder.target_stage.max(holder.dependency_stage) as usize {
-                    schedule.graph.add_edge(occupy, holder.tasks[i]);
+                let last = holder.target_stage.max(holder.dependency_stage) as usize;
+                for &task in &holder.tasks[1..=last] {
+                    schedule.graph.add_edge(occupy, task);
                 }
             }
             let radius = stage.get_write_radius();
@@ -2211,7 +2208,7 @@ mod tests {
             "minecraft:plains".to_string(),
         )));
         for seed in 1..=8 {
-            let mut random = Random(0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(seed));
+            let mut random = Random(0x9E37_79B9_7F4A_7C15u64.wrapping_mul(seed));
             let channel = Arc::new(LevelChannel::new());
             let mut loading = ChunkLoading::new(channel.clone());
             let mut schedule = schedule(channel.clone());
