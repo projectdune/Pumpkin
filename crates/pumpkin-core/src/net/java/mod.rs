@@ -147,6 +147,14 @@ pub struct JavaClient {
     suspend_flushing: Arc<AtomicBool>,
 }
 
+/// The brand still has its length in front.
+fn is_geyser_brand(brand: &str) -> bool {
+    brand
+        .trim_start_matches(|c: char| !c.is_ascii_alphabetic())
+        .get(..6)
+        .is_some_and(|name| name.eq_ignore_ascii_case("geyser"))
+}
+
 impl JavaClient {
     #[must_use]
     pub fn from_pending(
@@ -771,6 +779,13 @@ impl JavaClient {
         self.close_token.cancel();
     }
 
+    /// Whether this is a Bedrock player who comes in through Geyser. It says so in the brand.
+    #[must_use]
+    pub fn is_geyser(&self) -> bool {
+        let brand = self.brand.load();
+        (**brand).as_deref().is_some_and(is_geyser_brand)
+    }
+
     pub fn is_closed(&self) -> bool {
         self.close_token.is_cancelled()
     }
@@ -1370,5 +1385,13 @@ mod tests {
         let mut got = vec![0; sent.len()];
         far.read_exact(&mut got).await.unwrap();
         assert_eq!(got, sent);
+    }
+
+    #[test]
+    fn geyser_is_known_by_its_brand() {
+        assert!(is_geyser_brand("\u{6}Geyser"));
+        assert!(!is_geyser_brand("\u{7}vanilla"));
+        assert!(!is_geyser_brand("\u{6}fabric"));
+        assert!(!is_geyser_brand(""));
     }
 }

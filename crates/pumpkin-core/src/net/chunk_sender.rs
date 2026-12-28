@@ -4,6 +4,7 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::hash::BuildHasher;
 use std::num::NonZero;
+use std::sync::{Arc, Weak};
 
 use crate::net::java::chunk_data::CPartlyLitChunk;
 use pumpkin_data::packet::CURRENT_MC_VERSION;
@@ -64,6 +65,8 @@ impl EncodedChunk {
 pub struct ChunkSender {
     pub pending_chunks: FxHashSet<Vector2<i32>>,
     sent_chunks: FxHashSet<Vector2<i32>>,
+    /// Chunks out of view that a Java client still holds, as they were when they left it.
+    kept_chunks: FxHashMap<Vector2<i32>, (Weak<ChunkData>, u64)>,
     /// Committed Bedrock chunks packets are still being encoded, by dispatch token.
     awaiting_delivery: FxHashMap<Vector2<i32>, u64>,
     /// Monotonic across resets, so a superseded dispatch can never match again.
@@ -80,6 +83,7 @@ impl ChunkSender {
         Self {
             pending_chunks: FxHashSet::default(),
             sent_chunks: FxHashSet::default(),
+            kept_chunks: FxHashMap::default(),
             awaiting_delivery: FxHashMap::default(),
             next_delivery_token: 0,
             in_flight_batches: 0,
@@ -92,6 +96,7 @@ impl ChunkSender {
     pub fn reset(&mut self) {
         self.pending_chunks.clear();
         self.sent_chunks.clear();
+        self.kept_chunks.clear();
         self.awaiting_delivery.clear();
         self.in_flight_batches = 0;
         self.send_quota = 0.0;
@@ -169,6 +174,51 @@ impl ChunkSender {
         {
             java_client.try_send_packet(&CUnloadChunk::new(pos.x, pos.y));
         }
+    }
+
+    /// A chunk left the view but stays close: a Java client goes on holding it, so that a player
+    /// who walks back over a chunk border doesn't need it again. Returns whether it is kept.
+    pub fn keep_chunk(&mut self, pos: Vector2<i32>, chunk: &Arc<ChunkData>) -> bool {
+        // One that still waits to be sent once more is not what the client holds.
+        if self.pending_chunks.contains(&pos) || !self.sent_chunks.remove(&pos) {
+            return false;
+        }
+        self.kept_chunks
+            .insert(pos, (Arc::downgrade(chunk), chunk.packet_revision()));
+        true
+    }
+
+    /// A chunk came into view. Returns whether the client still holds it exactly as it is now;
+    /// if not, it has to be sent.
+    pub fn take_back(&mut self, pos: Vector2<i32>, chunk: Option<&Arc<ChunkData>>) -> bool {
+        let Some((kept, revision)) = self.kept_chunks.remove(&pos) else {
+            return false;
+        };
+        let same = chunk.is_some_and(|chunk| {
+            std::ptr::eq(kept.as_ptr(), Arc::as_ptr(chunk)) && chunk.packet_revision() == revision
+        });
+        if same {
+            self.sent_chunks.insert(pos);
+        }
+        same
+    }
+
+    /// Makes the client forget the chunks it holds out of view, except those `stays` is true for.
+    pub fn forget_kept_chunks(
+        &mut self,
+        client: &ClientPlatform,
+        stays: impl Fn(&Vector2<i32>) -> bool,
+    ) {
+        self.kept_chunks.retain(|pos, _| {
+            let stays = stays(pos);
+            if !stays
+                && let ClientPlatform::Java(java_client) = client
+                && !java_client.is_closed()
+            {
+                java_client.try_send_packet(&CUnloadChunk::new(pos.x, pos.y));
+            }
+            stays
+        });
     }
 
     fn collect_sorted_candidates(
@@ -453,9 +503,10 @@ mod tests {
     use super::*;
     use crate::net::java::chunk_data::light_of_sections;
     use pumpkin_data::Block;
+    use pumpkin_nbt::compound::NbtCompound;
     use pumpkin_protocol::codec::bit_set::BitSet;
+    use pumpkin_util::math::position::BlockPos;
     use pumpkin_world::chunk::format::LightContainer;
-    use std::sync::Arc;
 
     #[test]
     fn players_share_a_chunk_packet_until_the_chunk_changes() {
@@ -554,6 +605,54 @@ mod tests {
         assert!(second.is_current());
         assert_ne!(chunk.take_light_left_out(1 << 20), 0);
         assert!(!second.is_current());
+    }
+
+    #[test]
+    fn a_chunk_that_comes_back_into_view_is_only_sent_again_if_it_changed() {
+        let pos = Vector2::new(3, -2);
+        let chunk = ChunkData::empty_sync(pos.x, pos.y);
+        let mut sender = ChunkSender::new();
+        assert!(!sender.keep_chunk(pos, &chunk), "it was never sent");
+
+        sender.mark_sent_out_of_band(pos);
+        sender.enqueue_chunk(pos);
+        assert!(!sender.keep_chunk(pos, &chunk), "it changed since");
+
+        sender.mark_sent_out_of_band(pos);
+        assert!(sender.keep_chunk(pos, &chunk));
+        assert!(!sender.is_chunk_ready(&pos), "out of view");
+        assert!(sender.take_back(pos, Some(&chunk)));
+        assert!(sender.is_chunk_ready(&pos));
+
+        assert!(sender.keep_chunk(pos, &chunk));
+        chunk
+            .section
+            .set_block_absolute_y(1, 64, 1, Block::STONE.default_state.id);
+        assert!(!sender.take_back(pos, Some(&chunk)), "a block changed");
+        assert!(!sender.is_chunk_ready(&pos));
+
+        sender.mark_sent_out_of_band(pos);
+        assert!(sender.keep_chunk(pos, &chunk));
+        chunk.changes_sent();
+        assert!(
+            !sender.take_back(pos, Some(&chunk)),
+            "a change was announced after it left the view"
+        );
+
+        sender.mark_sent_out_of_band(pos);
+        assert!(sender.keep_chunk(pos, &chunk));
+        chunk
+            .pending_block_entities
+            .lock()
+            .unwrap()
+            .insert(BlockPos::new(49, 64, -31), NbtCompound::default());
+        assert!(!sender.take_back(pos, Some(&chunk)), "a sign changed");
+
+        sender.mark_sent_out_of_band(pos);
+        assert!(sender.keep_chunk(pos, &chunk));
+        let loaded_again = ChunkData::empty_sync(pos.x, pos.y);
+        assert!(!sender.take_back(pos, Some(&loaded_again)));
+        assert!(!sender.take_back(pos, Some(&chunk)), "it is no longer kept");
     }
 
     #[test]

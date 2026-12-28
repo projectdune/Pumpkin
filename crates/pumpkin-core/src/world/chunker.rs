@@ -12,6 +12,20 @@ use crate::{
     net::ClientPlatform,
 };
 
+/// Chunks a Java client goes on holding beyond its view, so that walking back and forth over a
+/// chunk border doesn't send the same row of chunks every time.
+const KEPT_BEYOND_VIEW: i32 = 4;
+/// Centers a player left whose chunks stay loaded.
+const LEFT_CENTERS: usize = 3;
+
+/// How far from its center chunk, along either axis, a Java client holds chunks. It ignores any
+/// further away than three beyond the distance the login names, which is the server's.
+fn kept_distance(view_distance: NonZero<u8>, server_view_distance: NonZero<u8>) -> i32 {
+    // `Cylindrical` reaches one chunk beyond the view distance.
+    (i32::from(view_distance.get()) + 1 + KEPT_BEYOND_VIEW)
+        .min(i32::from(server_view_distance.get()) + 3)
+}
+
 pub fn get_view_distance(player: &Player) -> NonZero<u8> {
     let fallback = NonZero::new(2).unwrap_or(NonZero::<u8>::MIN);
     let Some(server) = player.world().server.upgrade() else {
@@ -127,7 +141,28 @@ pub fn update_position(player: &Arc<Player>) {
             held_tickets.replace((new_chunk_center, new_view_level, new_sim_level))
         {
             if let Some(view) = held_view {
-                lock.remove_ticket(held_center, view);
+                let mut left = player
+                    .left_chunk_tickets
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if held_center == new_chunk_center {
+                    lock.remove_ticket(held_center, view);
+                } else {
+                    left.push_back((held_center, view));
+                }
+                left.retain(|&(center, view)| {
+                    let stays = center != new_chunk_center
+                        && is_within_chebyshev_distance(new_chunk_center, center, KEPT_BEYOND_VIEW);
+                    if !stays {
+                        lock.remove_ticket(center, view);
+                    }
+                    stays
+                });
+                if left.len() > LEFT_CENTERS
+                    && let Some((center, view)) = left.pop_front()
+                {
+                    lock.remove_ticket(center, view);
+                }
             }
             if let Some(sim) = held_sim {
                 lock.remove_ticket(held_center, sim);
@@ -137,20 +172,51 @@ pub fn update_position(player: &Arc<Player>) {
     };
     drop(held_tickets);
 
+    let kept_distance = match player.client.as_ref() {
+        ClientPlatform::Java(client) if !client.is_geyser() => {
+            world.server.upgrade().map(|server| {
+                kept_distance(
+                    view_distance,
+                    server.advanced_config.networking.java.view_distance,
+                )
+            })
+        }
+        // Bedrock clients drop chunks by a rule of their own.
+        _ => None,
+    };
+    let stays = |pos: &Vector2<i32>| {
+        kept_distance.is_some_and(|kept| is_within_chebyshev_distance(new_chunk_center, *pos, kept))
+    };
+    let mut back_in_view = Vec::new();
     {
         let mut sender = player
             .chunk_sender
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Before the first of the new chunks can go out: changes to it have to follow it.
-        player.watched_section.store(new_cylindrical);
         for pos in &unloading_chunks {
-            sender.unload_chunk(&player.client, *pos);
+            let kept = stays(pos)
+                && level
+                    .loaded_chunks
+                    .get(pos)
+                    .is_some_and(|chunk| sender.keep_chunk(*pos, chunk.value()));
+            if !kept {
+                sender.unload_chunk(&player.client, *pos);
+            }
         }
+        // Between the two: what changes in a chunk after it is kept, and before one can go out or
+        // come back, is sent or makes the chunk count as changed.
+        player.watched_section.store(new_cylindrical);
         for pos in &loading_chunks {
-            sender.enqueue_chunk(*pos);
+            let chunk = level.loaded_chunks.get(pos);
+            if sender.take_back(*pos, chunk.as_deref()) {
+                back_in_view.push(*pos);
+            } else {
+                sender.enqueue_chunk(*pos);
+            }
         }
+        sender.forget_kept_chunks(&player.client, stays);
     }
+    player.pair_entities_in_chunks(&world, &back_in_view);
 
     // Make sure the watched section and the chunk watcher updates are async atomic. We want to
     // ensure what we unload when the player disconnects is correct.
