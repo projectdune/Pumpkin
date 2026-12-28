@@ -598,10 +598,10 @@ impl Cache {
         }
         self.surface_biomes = Some(Box::new(neighborhood));
     }
-    /// All stages up to `target` for a chunk that stays empty, as do the ones next to it. It then
-    /// needs no other chunks, not even for its light: open sky from top to bottom, which the
-    /// normal steps store in every dimension.
-    pub fn advance_empty(
+    /// All stages up to `target` for a chunk that needs no other chunks, not even for its light:
+    /// that is the same everywhere, or the chunk and the ones next to it are empty. Then it has
+    /// open sky from top to bottom, which the normal steps store in every dimension.
+    pub fn advance_alone(
         &mut self,
         target: StagedChunkEnum,
         generator: &generator::WorldGenerator,

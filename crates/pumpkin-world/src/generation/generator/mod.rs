@@ -79,7 +79,8 @@ pub trait CustomChunkGenerator: Send + Sync {
     }
 
     /// The chunks this generator builds in, if it leaves all others empty. Only used together
-    /// with `any_order`.
+    /// with `any_order`. The server then makes a chunk without the ones around it where it can:
+    /// `step_to_features` gets a cache with that one chunk only.
     fn built_area(&self) -> Option<ChunkArea> {
         None
     }

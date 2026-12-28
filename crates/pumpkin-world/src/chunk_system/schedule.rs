@@ -604,18 +604,29 @@ impl GenerationSchedule {
         true
     }
 
-    /// Whether a chunk can get all its stages up to `target` at once (`Cache::advance_empty`):
-    /// there is nothing in it or next to it, neither from the generator, nor from disk, nor from
-    /// a player who already built in a finished chunk. `None` while that isn't known yet.
-    pub(crate) fn is_empty_up_to(
+    /// Whether a chunk can get all its stages up to `target` at once (`Cache::advance_alone`):
+    /// it is new and its generator builds every chunk on its own. Its light must not come from
+    /// other chunks either: it is the same everywhere, or there is nothing in the chunk or next to
+    /// it, neither from the generator, nor from disk, nor from a player who already built in a
+    /// finished chunk. `None` while that isn't known yet.
+    pub(crate) fn stands_alone_up_to(
         chunk_map: &HashMapType<ChunkPos, ChunkHolder>,
         built_area: Option<ChunkArea>,
+        lighting: LightingEngineConfig,
         pos: ChunkPos,
         target: StagedChunkEnum,
     ) -> Option<bool> {
-        if built_area.is_none_or(|area| area.is_near(pos))
-            || !chunk_map.get(&pos).is_some_and(|holder| holder.fresh)
-        {
+        let Some(area) = built_area else {
+            return Some(false);
+        };
+        if !chunk_map.get(&pos).is_some_and(|holder| holder.fresh) {
+            return Some(false);
+        }
+        // With the same light everywhere nothing is left that comes from other chunks.
+        if lighting != LightingEngineConfig::Default {
+            return Some(true);
+        }
+        if area.is_near(pos) {
             return Some(false);
         }
         if target < StagedChunkEnum::Lighting {
@@ -656,7 +667,13 @@ impl GenerationSchedule {
             return false;
         };
         let target = holder.target_stage.max(holder.dependency_stage);
-        match Self::is_empty_up_to(&self.chunk_map, self.built_area, pos, target) {
+        match Self::stands_alone_up_to(
+            &self.chunk_map,
+            self.built_area,
+            self.lighting_config,
+            pos,
+            target,
+        ) {
             Some(true) => return holder.chunk.is_some(),
             Some(false) => {}
             None => return false,
@@ -1296,8 +1313,7 @@ impl GenerationSchedule {
                                 self.chunk_map.remove(&new_pos).expect("holder exists");
                             let stage = StagedChunkEnum::Full;
                             if new_pos == pos {
-                                let from_any_stage =
-                                    self.built_area.is_some_and(|area| !area.is_near(pos));
+                                let from_any_stage = self.built_area.is_some();
                                 if holder.current_stage != StagedChunkEnum::Spawn && !from_any_stage
                                 {
                                     warn!(
@@ -1673,14 +1689,15 @@ impl GenerationSchedule {
                             continue;
                         }
 
-                        let empty_up_to = (Self::is_empty_up_to(
+                        let alone_up_to = (Self::stands_alone_up_to(
                             &self.chunk_map,
                             self.built_area,
+                            self.lighting_config,
                             node.pos,
                             effective_target,
                         ) == Some(true))
                         .then_some(effective_target);
-                        let write_radius = if empty_up_to.is_some() {
+                        let write_radius = if alone_up_to.is_some() {
                             0
                         } else {
                             node.stage.get_write_radius()
@@ -1692,7 +1709,7 @@ impl GenerationSchedule {
                             write_radius << 1 | 1,
                         );
 
-                        if node.stage == StagedChunkEnum::Surface && empty_up_to.is_none() {
+                        if node.stage == StagedChunkEnum::Surface && alone_up_to.is_none() {
                             let mut neighborhood =
                                 SurfaceBiomeNeighborhood::new(node.pos.x, node.pos.y);
                             for dx in -1..=1 {
@@ -1781,8 +1798,8 @@ impl GenerationSchedule {
                         let send_chunk = self.send_chunk.clone();
                         let level = level.clone();
 
-                        // An empty chunk's job is right only with the generator that leaves it empty.
-                        let fixed = empty_up_to.map(|_| generator);
+                        // The job is right only for a generator that builds this chunk on its own.
+                        let fixed = alone_up_to.map(|_| generator);
                         let generator_of = level.clone();
                         spawn_generation(
                             move || fixed.clone().unwrap_or_else(|| generator_of.world_gen()),
@@ -1791,7 +1808,7 @@ impl GenerationSchedule {
                                     pos,
                                     cache,
                                     stage,
-                                    empty_up_to,
+                                    alone_up_to,
                                     &level,
                                     generator,
                                 );

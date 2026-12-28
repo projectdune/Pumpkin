@@ -4,11 +4,13 @@ use crate::chunk::format::LightContainer;
 use crate::chunk_system::dag::Node;
 use crate::chunk_system::dag::NodeKey;
 use crate::chunk_system::schedule::{TaskHeapNode, Wanted};
+use crate::generation::built_chunk::BuiltChunks;
 use crate::generation::generator::{ChunkArea, CustomChunkGenerator, WorldGenerator};
 use crate::generation::proto_chunk::ProtoChunk;
 use crate::generation::proto_chunk_test::stage_parity::TestBlockRegistry;
 use crate::level::Level;
 use crate::world::WorldPortalExt;
+use pumpkin_config::lighting::LightingEngineConfig;
 use pumpkin_config::world::LevelConfig;
 use pumpkin_data::dimension::Dimension;
 use pumpkin_data::{Block, BlockStateId};
@@ -581,6 +583,37 @@ struct Island {
     dimension: Dimension,
     /// How many chunks were made in one job.
     at_once: Arc<AtomicUsize>,
+    shared: Option<Arc<Shared>>,
+}
+
+/// What worlds with the same generator have together, as a plugin's do.
+#[derive(Default)]
+struct Shared {
+    built: BuiltChunks,
+    /// How often a chunk was built.
+    builds: AtomicUsize,
+}
+
+#[derive(Clone)]
+struct Setup {
+    order: Order,
+    dimension: Dimension,
+    lighting: LightingEngineConfig,
+    shared: Option<Arc<Shared>>,
+    /// Somebody changes the island as soon as its first chunk is there.
+    changed: bool,
+}
+
+impl Setup {
+    const fn new(order: Order, dimension: Dimension, lighting: LightingEngineConfig) -> Self {
+        Self {
+            order,
+            dimension,
+            lighting,
+            shared: None,
+            changed: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -624,6 +657,24 @@ impl CustomChunkGenerator for Island {
     }
 
     fn step_to_noise(&self, chunk: &mut ProtoChunk) {
+        match &self.shared {
+            Some(shared)
+                if (ISLAND.min.x..=ISLAND.max.x).contains(&chunk.x)
+                    && (ISLAND.min.y..=ISLAND.max.y).contains(&chunk.z) =>
+            {
+                shared.built.place(0, chunk, |chunk| {
+                    shared.builds.fetch_add(1, Ordering::Relaxed);
+                    Self::build(chunk);
+                });
+            }
+            _ => Self::build(chunk),
+        }
+        chunk.stage = StagedChunkEnum::Noise;
+    }
+}
+
+impl Island {
+    fn build(chunk: &mut ProtoChunk) {
         for x in chunk.x * 16..chunk.x * 16 + 16 {
             for z in chunk.z * 16..chunk.z * 16 + 16 {
                 let edge = 40 + (x * 7 + z * 13).rem_euclid(5);
@@ -647,7 +698,6 @@ impl CustomChunkGenerator for Island {
                 }
             }
         }
-        chunk.stage = StagedChunkEnum::Noise;
     }
 }
 
@@ -665,15 +715,20 @@ struct Seen {
 /// All chunks in view of players who come to these places, 150 ms apart, and how many chunks were
 /// made in one job.
 async fn island_seen_from(
-    order: Order,
-    dimension: Dimension,
+    setup: Setup,
     players: &[ChunkPos],
 ) -> (BTreeMap<(i32, i32), Seen>, usize) {
     const VIEW: i32 = 8;
+    let Setup {
+        order, dimension, ..
+    } = setup;
     let at_once = Arc::new(AtomicUsize::new(0));
     let folder = tempfile::TempDir::new().unwrap();
     let level = Level::from_root_folder(
-        &LevelConfig::default(),
+        &LevelConfig {
+            lighting: setup.lighting,
+            ..Default::default()
+        },
         folder.path().to_path_buf(),
         0,
         dimension.clone(),
@@ -686,6 +741,7 @@ async fn island_seen_from(
             order,
             dimension: dimension.clone(),
             at_once: at_once.clone(),
+            shared: setup.shared.clone(),
         }))));
     };
     set_order(if order == Order::Changing {
@@ -717,10 +773,19 @@ async fn island_seen_from(
         .flat_map(|x| (-6..=6).map(move |z| ChunkPos::new(x, z)))
         .collect();
     let started = Instant::now();
+    let mut changed = !setup.changed;
     while !wanted
         .iter()
         .all(|pos| level.loaded_chunks.contains_key(pos))
+        || !changed
     {
+        if let Some(chunk) = level.loaded_chunks.get(&ChunkPos::new(0, 0)) {
+            let lamp = Block::GLOWSTONE.default_state.id;
+            for x in 0..16 {
+                chunk.section.set_block_absolute_y(x, 55, 0, lamp);
+            }
+            changed = true;
+        }
         assert!(started.elapsed() < Duration::from_secs(60));
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -768,43 +833,107 @@ async fn an_island_without_a_sky_is_the_same_whatever_order_its_chunks_are_made_
     the_same_whatever_order(Dimension::THE_NETHER).await;
 }
 
-async fn the_same_whatever_order(dimension: Dimension) {
-    let (expected, at_once) =
-        island_seen_from(Order::ByStage, dimension.clone(), &[ChunkPos::new(0, 0)]).await;
-    assert_eq!(at_once, 0);
-    let lit = |light: &Light| light.iter().flatten().any(|&level| level > 0 && level < 15);
-    assert!(expected.values().any(|seen| lit(&seen.sky)));
-    assert!(expected.values().any(|seen| lit(&seen.lamps)));
+fn assert_same(
+    expected: &BTreeMap<(i32, i32), Seen>,
+    seen: &BTreeMap<(i32, i32), Seen>,
+    case: &str,
+) {
+    for (pos, expected) in expected {
+        let seen = &seen[pos];
+        assert!(expected.blocks == seen.blocks, "blocks of {pos:?} {case}");
+        assert!(expected.sky == seen.sky, "sky light of {pos:?} {case}");
+        assert!(expected.lamps == seen.lamps, "lamps of {pos:?} {case}");
+        assert_eq!(expected.rest, seen.rest, "of {pos:?} {case}");
+    }
+}
 
-    let (east, north) = (ChunkPos::new(2, 0), ChunkPos::new(0, -2));
-    for players in [
-        &[ChunkPos::new(0, 0)][..],
-        &[east, north],
-        &[north, ChunkPos::new(-2, 1), east],
-    ] {
-        for order in [Order::NearFirst, Order::NearFirstInArea, Order::Changing] {
-            let (seen, at_once) = island_seen_from(order, dimension.clone(), players).await;
-            let at = |pos: &(i32, i32)| format!("of {pos:?} from {players:?}, {order:?}");
-            for (pos, expected) in &expected {
-                let seen = &seen[pos];
-                assert!(expected.blocks == seen.blocks, "blocks {}", at(pos));
-                assert!(expected.sky == seen.sky, "sky light {}", at(pos));
-                assert!(expected.lamps == seen.lamps, "lamps' light {}", at(pos));
-                assert_eq!(expected.rest, seen.rest, "{}", at(pos));
-            }
-            // All in view but the island and the chunks next to it.
-            let empty = expected
-                .keys()
-                .filter(|(x, z)| !ISLAND.is_near(ChunkPos::new(*x, *z)));
-            match order {
-                Order::NearFirstInArea => {
-                    assert!(at_once >= empty.count(), "{at_once} in one job");
+async fn the_same_whatever_order(dimension: Dimension) {
+    use LightingEngineConfig::{Dark, Default, Full};
+    for lighting in [Default, Full, Dark] {
+        let setup = |order| Setup::new(order, dimension.clone(), lighting);
+        let (expected, at_once) =
+            island_seen_from(setup(Order::ByStage), &[ChunkPos::new(0, 0)]).await;
+        assert_eq!(at_once, 0);
+        if lighting == Default {
+            let lit = |light: &Light| light.iter().flatten().any(|&level| level > 0 && level < 15);
+            assert!(expected.values().any(|seen| lit(&seen.sky)));
+            assert!(expected.values().any(|seen| lit(&seen.lamps)));
+        }
+
+        let (east, north) = (ChunkPos::new(2, 0), ChunkPos::new(0, -2));
+        for players in [
+            &[ChunkPos::new(0, 0)][..],
+            &[east, north],
+            &[north, ChunkPos::new(-2, 1), east],
+        ] {
+            for order in [Order::NearFirst, Order::NearFirstInArea, Order::Changing] {
+                let (seen, at_once) = island_seen_from(setup(order), players).await;
+                let light = lighting as u8;
+                assert_same(
+                    &expected,
+                    &seen,
+                    &format!("from {players:?}, {order:?}, light {light}"),
+                );
+                // With light to work out, all in view but the island and the chunks next to it.
+                let alone = expected
+                    .keys()
+                    .filter(|(x, z)| lighting != Default || !ISLAND.is_near(ChunkPos::new(*x, *z)));
+                match order {
+                    Order::NearFirstInArea => {
+                        assert!(at_once >= alone.count(), "{at_once} in one job");
+                    }
+                    Order::Changing => {}
+                    Order::ByStage | Order::NearFirst => assert_eq!(at_once, 0),
                 }
-                Order::Changing => {}
-                Order::ByStage | Order::NearFirst => assert_eq!(at_once, 0),
             }
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_in_one_world_does_not_show_in_the_next_with_the_same_generator() {
+    for lighting in [LightingEngineConfig::Default, LightingEngineConfig::Full] {
+        let player = &[ChunkPos::new(0, 0)];
+        let setup = Setup::new(Order::NearFirstInArea, Dimension::OVERWORLD, lighting);
+        let (expected, _) = island_seen_from(setup.clone(), player).await;
+        let shared = Some(Arc::<Shared>::default());
+        let (first, _) = island_seen_from(
+            Setup {
+                shared: shared.clone(),
+                changed: true,
+                ..setup.clone()
+            },
+            player,
+        )
+        .await;
+        assert!(first[&(0, 0)].blocks != expected[&(0, 0)].blocks);
+        let (second, _) = island_seen_from(Setup { shared, ..setup }, player).await;
+        assert_same(&expected, &second, "in the second world");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worlds_that_open_at_the_same_moment_have_their_island_built_once() {
+    let player = &[ChunkPos::new(0, 0)];
+    let setup = Setup::new(
+        Order::NearFirstInArea,
+        Dimension::OVERWORLD,
+        LightingEngineConfig::Full,
+    );
+    let (expected, _) = island_seen_from(setup.clone(), player).await;
+    let shared = Arc::<Shared>::default();
+    let setup = Setup {
+        shared: Some(shared.clone()),
+        ..setup
+    };
+    let worlds: Vec<_> = (0..8)
+        .map(|_| tokio::spawn(island_seen_from(setup.clone(), player)))
+        .collect();
+    for world in worlds {
+        assert_same(&expected, &world.await.unwrap().0, "in one of 8 worlds");
+    }
+    let chunks = (ISLAND.max.x - ISLAND.min.x + 1) * (ISLAND.max.y - ISLAND.min.y + 1);
+    assert_eq!(shared.builds.load(Ordering::Relaxed), chunks as usize);
 }
 
 #[test]
@@ -819,7 +948,8 @@ fn only_chunks_with_nothing_in_or_next_to_them_are_made_at_once() {
     };
     let mut chunks: HashMapType<_, _> = around().map(|pos| (pos, holder())).collect();
     let empty = |chunks: &HashMapType<_, _>, area, target| {
-        GenerationSchedule::is_empty_up_to(chunks, area, far, target)
+        let light = LightingEngineConfig::Default;
+        GenerationSchedule::stands_alone_up_to(chunks, area, light, far, target)
     };
     let full = StagedChunkEnum::Full;
 
@@ -830,6 +960,12 @@ fn only_chunks_with_nothing_in_or_next_to_them_are_made_at_once() {
         ..ISLAND
     };
     assert_eq!(empty(&chunks, Some(next_to_it), full), Some(false));
+    let same_light = |chunks: &HashMapType<_, _>, area| {
+        let light = LightingEngineConfig::Full;
+        GenerationSchedule::stands_alone_up_to(chunks, area, light, far, full)
+    };
+    assert_eq!(same_light(&chunks, Some(next_to_it)), Some(true));
+    assert_eq!(same_light(&chunks, None), Some(false));
 
     // A chunk next to it isn't read from disk yet: only its light has to wait for that.
     let neighbor = far.add_raw(1, 1);
