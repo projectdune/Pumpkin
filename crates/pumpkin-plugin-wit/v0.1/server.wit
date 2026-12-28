@@ -236,6 +236,11 @@ interface server {
         /// token is unknown or the login already ended.
         resume-login: func(token: u32, kick-message: option<text-component>) -> bool;
 
+        /// Returns whether the connection that `defer-login` gave this token for still exists,
+        /// in login or in the world. A connection can end after its login was resumed and before
+        /// the player joins; no leave event is fired for that.
+        is-login-connected: func(token: u32) -> bool;
+
         /// Returns whether the server is in hardcore mode.
         is-hardcore: func() -> bool;
 

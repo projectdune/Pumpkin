@@ -154,9 +154,12 @@ impl PendingConnection {
             self.kick(pre_login_event.kick_message).await;
             return Some(PacketHandlerResult::Stop);
         }
-        if let Some(kick_message) = server.login_gate.wait(profile.id).await {
-            self.kick(kick_message).await;
-            return Some(PacketHandlerResult::Stop);
+        match server.login_gate.wait(profile.id).await {
+            Ok(held_login) => self.held_login = held_login,
+            Err(kick_message) => {
+                self.kick(kick_message).await;
+                return Some(PacketHandlerResult::Stop);
+            }
         }
 
         let props = profile.properties.load();

@@ -40,7 +40,7 @@ use crate::{
         can_not_join,
     },
     plugin::server::packet::{ConnectionPacketReceivedEvent, ConnectionPacketSentEvent},
-    server::Server,
+    server::{Server, login_gate::HeldLogin},
 };
 
 use super::{JavaClient, JavaReadHalf, JavaWriteHalf};
@@ -78,6 +78,8 @@ pub struct PendingConnection {
     /// Whether `CLoginSuccess` has been sent, mirroring vanilla's
     /// `State::PROTOCOL_SWITCHING`. Login acknowledgement is only valid after it.
     pub login_success_sent: bool,
+    /// Tells plugins that deferred this login that the connection is still there.
+    pub held_login: HeldLogin,
     /// For the connection packet events.
     server: Weak<Server>,
 }
@@ -127,6 +129,7 @@ impl PendingConnection {
             packet_limiter,
             login_started: false,
             login_success_sent: false,
+            held_login: HeldLogin::default(),
             verify_token: None,
             vine_challenge: None,
             server,
