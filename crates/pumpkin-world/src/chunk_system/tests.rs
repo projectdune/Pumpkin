@@ -914,20 +914,20 @@ async fn a_change_in_one_world_does_not_show_in_the_next_with_the_same_generator
 
 #[tokio::test(flavor = "multi_thread")]
 async fn worlds_that_open_at_the_same_moment_have_their_island_built_once() {
-    let player = &[ChunkPos::new(0, 0)];
+    const PLAYER: &[ChunkPos] = &[ChunkPos::new(0, 0)];
     let setup = Setup::new(
         Order::NearFirstInArea,
         Dimension::OVERWORLD,
         LightingEngineConfig::Full,
     );
-    let (expected, _) = island_seen_from(setup.clone(), player).await;
+    let (expected, _) = island_seen_from(setup.clone(), PLAYER).await;
     let shared = Arc::<Shared>::default();
     let setup = Setup {
         shared: Some(shared.clone()),
         ..setup
     };
     let worlds: Vec<_> = (0..8)
-        .map(|_| tokio::spawn(island_seen_from(setup.clone(), player)))
+        .map(|_| tokio::spawn(island_seen_from(setup.clone(), PLAYER)))
         .collect();
     for world in worlds {
         assert_same(&expected, &world.await.unwrap().0, "in one of 8 worlds");
