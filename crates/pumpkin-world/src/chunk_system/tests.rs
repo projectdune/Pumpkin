@@ -8,6 +8,7 @@ use crate::generation::generator::{ChunkArea, CustomChunkGenerator, WorldGenerat
 use crate::generation::proto_chunk::ProtoChunk;
 use crate::generation::proto_chunk_test::stage_parity::TestBlockRegistry;
 use crate::level::Level;
+use crate::world::WorldPortalExt;
 use pumpkin_config::world::LevelConfig;
 use pumpkin_data::dimension::Dimension;
 use pumpkin_data::{Block, BlockStateId};
@@ -744,7 +745,7 @@ async fn island_seen_from(
                 lamps: bytes(&light.block_light),
                 rest: format!(
                     "{:?} {:?} {:?} {:?}",
-                    chunk.heightmap.lock().unwrap(),
+                    *chunk.heightmap.lock().unwrap(),
                     chunk.section.dump_biomes(),
                     chunk.status,
                     chunk.light_populated,
