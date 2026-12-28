@@ -60,6 +60,7 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
     struct TestSpawner {
         runtime: tokio::runtime::Handle,
     }
@@ -75,6 +76,24 @@ mod tests {
             task: Box<dyn FnOnce() + Send + 'static>,
         ) -> Result<(), SpawnError> {
             drop(self.runtime.spawn_blocking(task));
+            Ok(())
+        }
+    }
+
+    /// Lets a blocking task run well ahead of whoever started it, as a busy machine may do.
+    struct HeadStartSpawner(TestSpawner);
+
+    impl RuntimeSpawner for HeadStartSpawner {
+        fn spawn(&self, task: SpawnFuture) -> Result<(), SpawnError> {
+            self.0.spawn(task)
+        }
+
+        fn spawn_blocking(
+            &self,
+            task: Box<dyn FnOnce() + Send + 'static>,
+        ) -> Result<(), SpawnError> {
+            self.0.spawn_blocking(task)?;
+            std::thread::sleep(Duration::from_millis(100));
             Ok(())
         }
     }
@@ -789,7 +808,9 @@ mod tests {
 
     /// Mirrors synchronous game methods that call `fire_blocking` from a
     /// blocking worker while the host import keeps the active store pumpable.
-    async fn blocking_host_operation_propagates_the_reentry_chain() {
+    async fn blocking_host_operation_propagates_the_reentry_chain(
+        spawner: Arc<dyn RuntimeSpawner>,
+    ) {
         let engine = test_engine(StoreMode::Sequential);
         let component = Component::new(&engine, sync_reentry_component()).expect("test component");
 
@@ -845,7 +866,16 @@ mod tests {
             .expect("run export");
         assert!(run_slot.set(run).is_ok());
 
-        let driver = TestStore::new(store, StoreMode::Sequential).await;
+        let driver = TestStore(Arc::new(
+            LegacyStore::start(
+                store,
+                LegacySyncReentry::new(),
+                spawner,
+                StoreMode::Sequential,
+            )
+            .await
+            .expect("start test Store driver"),
+        ));
         assert!(driver_slot.set(driver.clone()).is_ok());
 
         timeout(
@@ -1302,7 +1332,13 @@ mod tests {
         assert_synchronous_reentry_depth_is_bounded_and_recovers();
         timeout(Duration::from_secs(10), async {
             sync_lifted_same_instance_reentry_completes().await;
-            blocking_host_operation_propagates_the_reentry_chain().await;
+            let runtime = tokio::runtime::Handle::current();
+            let spawner = TestSpawner { runtime };
+            blocking_host_operation_propagates_the_reentry_chain(Arc::new(spawner.clone())).await;
+            blocking_host_operation_propagates_the_reentry_chain(Arc::new(HeadStartSpawner(
+                spawner,
+            )))
+            .await;
             unrelated_guest_call_waits_for_the_active_chain().await;
             opposing_plugin_roots_scenario().await;
         })

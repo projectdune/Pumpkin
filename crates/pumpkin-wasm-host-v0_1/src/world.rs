@@ -1072,29 +1072,16 @@ impl pumpkin::plugin::world::HostWorld for PluginHostState {
         world: Resource<World>,
         generator_id: u32,
     ) -> wasmtime::Result<()> {
-        let world_ref = self.get(&world)?.clone();
-        let Some(plugin_weak) = self.plugin.as_ref() else {
-            return Ok(());
-        };
-        let Some(plugin) = plugin_weak.upgrade() else {
-            return Ok(());
-        };
-        let Some(server) = self.server.clone() else {
-            return Ok(());
-        };
+        set_generator(self, &world, generator_id, None)
+    }
 
-        let wasm_gen = Arc::new(WasmChunkGenerator {
-            generator_id,
-            plugin,
-            dimension: world_ref.dimension.clone(),
-            seed: world_ref.level.seed.0,
-            server,
-        });
-
-        world_ref.level.set_world_gen(Arc::new(
-            pumpkin_world::generation::generator::WorldGenerator::Custom(wasm_gen),
-        ));
-        Ok(())
+    fn set_area_generator(
+        &mut self,
+        world: Resource<World>,
+        generator_id: u32,
+        area: pumpkin::plugin::world::GeneratorArea,
+    ) -> wasmtime::Result<()> {
+        set_generator(self, &world, generator_id, Some(area))
     }
 
     fn get_name(&mut self, world: Resource<World>) -> wasmtime::Result<String> {
@@ -2224,9 +2211,45 @@ impl Drop for ProtoChunkRestore<'_> {
     }
 }
 
+fn set_generator(
+    state: &PluginHostState,
+    world: &Resource<World>,
+    generator_id: u32,
+    area: Option<pumpkin::plugin::world::GeneratorArea>,
+) -> wasmtime::Result<()> {
+    let world_ref = state.get(world)?.clone();
+    let Some(plugin) = state.plugin.as_ref().and_then(std::sync::Weak::upgrade) else {
+        return Ok(());
+    };
+    let Some(server) = state.server.clone() else {
+        return Ok(());
+    };
+
+    let wasm_gen = Arc::new(WasmChunkGenerator {
+        generator_id,
+        area,
+        plugin,
+        dimension: world_ref.dimension.clone(),
+        seed: world_ref.level.seed.0,
+        server,
+    });
+
+    world_ref.level.set_world_gen(Arc::new(
+        pumpkin_world::generation::generator::WorldGenerator::Custom(wasm_gen),
+    ));
+    Ok(())
+}
+
+/// Whether a chunk holds a part of the area.
+const fn touches(area: &pumpkin::plugin::world::GeneratorArea, x: i32, z: i32) -> bool {
+    area.min_x >> 4 <= x && x <= area.max_x >> 4 && area.min_z >> 4 <= z && z <= area.max_z >> 4
+}
+
 #[derive(Clone)]
 pub struct WasmChunkGenerator {
     pub generator_id: u32,
+    /// Set for a generator that only places blocks here; the server does the rest itself.
+    pub area: Option<pumpkin::plugin::world::GeneratorArea>,
     pub plugin: Arc<pumpkin_wasm_host_common::plugin::WasmPlugin>,
     pub dimension: pumpkin_data::dimension::Dimension,
     pub seed: u64,
@@ -2313,18 +2336,48 @@ impl pumpkin_world::generation::generator::CustomChunkGenerator for WasmChunkGen
         self.seed
     }
 
+    fn any_order(&self) -> bool {
+        // Outside its area and in features the plugin isn't asked, and it builds one chunk at a time.
+        self.area.is_some()
+    }
+
+    fn built_area(&self) -> Option<pumpkin_world::generation::generator::ChunkArea> {
+        let chunk = |x: i32, z: i32| pumpkin_world::chunk_system::ChunkPos::new(x >> 4, z >> 4);
+        let area = self.area.as_ref()?;
+        Some(pumpkin_world::generation::generator::ChunkArea {
+            min: chunk(area.min_x, area.min_z),
+            max: chunk(area.max_x, area.max_z),
+        })
+    }
+
     fn step_to_biomes(&self, chunk: &mut pumpkin_world::ProtoChunk) {
-        self.invoke_phase(pumpkin::plugin::world::GenerationPhase::Biomes, chunk);
+        if let Some(area) = &self.area {
+            chunk.flat_biome_map.fill(area.biome as u8);
+        } else {
+            self.invoke_phase(pumpkin::plugin::world::GenerationPhase::Biomes, chunk);
+        }
         chunk.stage = pumpkin_world::chunk_system::StagedChunkEnum::Biomes;
     }
 
     fn step_to_noise(&self, chunk: &mut pumpkin_world::ProtoChunk) {
-        self.invoke_phase(pumpkin::plugin::world::GenerationPhase::Noise, chunk);
+        let build = |chunk: &mut pumpkin_world::ProtoChunk| {
+            self.invoke_phase(pumpkin::plugin::world::GenerationPhase::Noise, chunk);
+        };
+        match &self.area {
+            Some(area) if touches(area, chunk.x, chunk.z) => {
+                let built = &self.plugin.built_chunks;
+                built.place(self.generator_id, chunk, build);
+            }
+            Some(_) => {}
+            None => build(chunk),
+        }
         chunk.stage = pumpkin_world::chunk_system::StagedChunkEnum::Noise;
     }
 
     fn step_to_surface(&self, chunk: &mut pumpkin_world::ProtoChunk) {
-        self.invoke_phase(pumpkin::plugin::world::GenerationPhase::Surface, chunk);
+        if self.area.is_none() {
+            self.invoke_phase(pumpkin::plugin::world::GenerationPhase::Surface, chunk);
+        }
         chunk.stage = pumpkin_world::chunk_system::StagedChunkEnum::Surface;
     }
 
@@ -2339,7 +2392,9 @@ impl pumpkin_world::generation::generator::CustomChunkGenerator for WasmChunkGen
     ) {
         let mid = ((cache.size * cache.size) >> 1) as usize;
         let chunk = cache.chunks[mid].get_proto_chunk_mut();
-        self.invoke_phase(pumpkin::plugin::world::GenerationPhase::Features, chunk);
+        if self.area.is_none() {
+            self.invoke_phase(pumpkin::plugin::world::GenerationPhase::Features, chunk);
+        }
         chunk.stage = pumpkin_world::chunk_system::StagedChunkEnum::Features;
     }
 }
@@ -2397,6 +2452,20 @@ pub(crate) fn to_wit_biome(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn area_touches_the_chunks_it_reaches_into() {
+        let area = pumpkin::plugin::world::GeneratorArea {
+            min_x: -17,
+            min_z: 0,
+            max_x: 16,
+            max_z: 15,
+            biome: pumpkin::plugin::biomes::Biome::Plains,
+        };
+        let touched: Vec<i32> = (-4..4).filter(|&x| touches(&area, x, 0)).collect();
+        assert_eq!(touched, [-2, -1, 0, 1]);
+        assert!(!touches(&area, 0, -1) && !touches(&area, 0, 1));
+    }
 
     #[test]
     fn wit_particle_ids_match_internal_particle_ids() {

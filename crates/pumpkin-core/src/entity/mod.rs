@@ -1571,6 +1571,27 @@ impl Entity {
             );
     }
 
+    /// Like [`Self::send_velocity`] for a player: the player hears at once, the Java clients
+    /// around them with the next move.
+    pub fn send_player_velocity(&self, player: &Player) {
+        let velocity = self.velocity.load();
+        self.last_sent_velocity.store(velocity);
+        let bedrock = CSetActorMotion {
+            target_runtime_id: VarULong(self.entity_id as u64),
+            motion: Vector3::new(velocity.x as f32, velocity.y as f32, velocity.z as f32),
+            tick: VarULong(0),
+        };
+        player.try_enqueue_packet_editioned(
+            &CEntityVelocity::new(self.entity_id.into(), velocity),
+            &bedrock,
+        );
+        let world = self.world.load();
+        if let Some(tracked) = world.entity_tracker.get_tracked_entity(self.entity_id) {
+            tracked.mark_pushed();
+            tracked.send_to_tracking_players_bedrock(&bedrock, &world);
+        }
+    }
+
     #[must_use]
     pub fn get_dimensions(&self, pose: EntityPose) -> EntityDimensions {
         if pose == EntityPose::Sleeping {
@@ -2828,7 +2849,7 @@ impl Entity {
     }
 
     /// Vanilla `ClientboundAddEntityPacket(entity, serverEntity)`: tracker, not live.
-    /// Players live: tracker skips `send_changes` for them.
+    /// Players live: a new viewer's next move packet has the full position.
     fn spawn_state(&self) -> SpawnState {
         if self.entity_type == &EntityType::PLAYER {
             SpawnState {
@@ -3570,6 +3591,9 @@ impl Entity {
         if let Some(pitch) = pitch {
             self.last_sent_pitch
                 .store((pitch * 256.0 / 360.0).rem_euclid(256.0) as u8, Relaxed);
+        }
+        if let Some(tracked) = world.entity_tracker.get_tracked_entity(self.entity_id) {
+            tracked.resync_viewers();
         }
         let chunk_pos = self.chunk_pos.load();
         world.broadcast_to_chunk(

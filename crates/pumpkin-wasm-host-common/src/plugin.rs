@@ -1,5 +1,11 @@
-use std::{any::Any, sync::Arc};
+use std::collections::HashMap;
+use std::{
+    any::Any,
+    sync::{Arc, Mutex, PoisonError},
+};
 use thiserror::Error;
+
+use pumpkin_world::{ProtoChunk, generation::built_chunk::BuiltChunk};
 
 use crate::{concurrent_store::LegacyStore, scheduler::TaskScheduler};
 
@@ -100,12 +106,48 @@ pub enum PluginApiVersion {
     V0_2,
 }
 
+/// The chunks a plugin's area generators (`world.set-area-generator`) have built, for the next
+/// world that uses the same generator.
+#[derive(Default)]
+pub struct BuiltChunks(Mutex<HashMap<BuiltChunkKey, Arc<BuiltChunk>>>);
+
+/// The generator's id, then the chunk's x, z, lowest y and height.
+type BuiltChunkKey = (u32, i32, i32, i32, u32);
+
+impl BuiltChunks {
+    /// Fills in what the generator built here before, or has `build` do it.
+    pub fn place(
+        &self,
+        generator_id: u32,
+        chunk: &mut ProtoChunk,
+        build: impl FnOnce(&mut ProtoChunk),
+    ) {
+        let key = (
+            generator_id,
+            chunk.x,
+            chunk.z,
+            i32::from(chunk.bottom_y()),
+            u32::from(chunk.height()),
+        );
+        let lock = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let built = lock().get(&key).cloned();
+        if let Some(built) = built {
+            built.place_in(chunk);
+        } else {
+            build(chunk);
+            let built = Arc::new(BuiltChunk::of(chunk));
+            lock().insert(key, built);
+        }
+    }
+}
+
 pub struct WasmPlugin {
     /// The guest exports of the plugin, as generated for `api_version`.
     pub plugin_instance: Arc<dyn Any + Send + Sync>,
     pub api_version: PluginApiVersion,
     pub store: LegacyStore,
     pub task_scheduler: Arc<TaskScheduler>,
+    pub built_chunks: BuiltChunks,
 }
 
 impl WasmPlugin {

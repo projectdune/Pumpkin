@@ -964,6 +964,11 @@ interface %world {
 
         /// Sets a custom chunk generator for this world using a registered generator ID.
         set-chunk-generator: func(generator-id: u32);
+        /// Like `set-chunk-generator`, for a generator that builds one thing in an otherwise empty
+        /// world (see `generator-area`). Much cheaper: the plugin is only called for the area, and
+        /// only once per chunk of it. The server keeps the blocks, and other worlds with the same
+        /// generator ID get them too, so use one generator for all worlds that should be the same.
+        set-area-generator: func(generator-id: u32, area: generator-area);
 
         /// Sets a namespaced custom data value on this world.
         set-custom-data: func(namespace: string, key: string, value: nbt-tree);
@@ -986,6 +991,18 @@ interface %world {
         noise,
         surface,
         features,
+    }
+
+    /// Where a generator set with `world.set-area-generator` places its blocks.
+    record generator-area {
+        /// Only the noise phase of the chunks that touch this box (block coordinates, inclusive)
+        /// is handed to the plugin. All other chunks stay empty.
+        min-x: s32,
+        min-z: s32,
+        max-x: s32,
+        max-z: s32,
+        /// The biome of the whole world. The biomes phase isn't handed to the plugin.
+        biome: biome,
     }
 
     /// Rules for a world used as a mine (`world.set-mine-rules`), enforced by the server so the

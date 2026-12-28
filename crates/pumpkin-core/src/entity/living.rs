@@ -3738,7 +3738,11 @@ impl EntityBase for LivingEntity {
 
         // Coalesce velocity sends to once per tick.
         if self.entity.velocity_dirty.swap(false, Ordering::SeqCst) {
-            self.entity.send_velocity();
+            if let Some(player) = caller.get_player() {
+                self.entity.send_player_velocity(player);
+            } else {
+                self.entity.send_velocity();
+            }
         }
 
         // Fetch supporting blocks for players or other entities

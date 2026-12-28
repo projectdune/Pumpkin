@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 pub use crate::wit::pumpkin::plugin::biomes::Biome as PluginBiome;
-pub use crate::wit::pumpkin::plugin::world::{ColumnRun, GenerationPhase};
+pub use crate::wit::pumpkin::plugin::world::{ColumnRun, GenerationPhase, GeneratorArea};
 
 /// Wrapper around the WIT `chunk-buffer` resource representing a 16x16 chunk column
 /// being generated.
@@ -121,7 +121,8 @@ pub struct GeneratorManager;
 impl GeneratorManager {
     /// Registers a custom chunk generator and returns its unique generator ID.
     ///
-    /// You can then set this generator on a world using `world.set_chunk_generator(id)`.
+    /// You can then set this generator on a world using `world.set_chunk_generator(id)`, or
+    /// `world.set_area_generator(id, area)` when it builds one thing in an otherwise empty world.
     pub fn register<G: ChunkGenerator>(generator: G) -> u32 {
         let mut id_lock = NEXT_GENERATOR_ID.lock().unwrap_or_else(|e| e.into_inner());
         let id = *id_lock;

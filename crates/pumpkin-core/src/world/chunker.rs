@@ -45,17 +45,19 @@ pub fn update_position(player: &Arc<Player>) {
     let new_chunk_center = entity.chunk_pos.load();
     let old_cylindrical = player.watched_section.load();
 
-    // Vanilla `ChunkMap.move` -> re-pair on every move, not only on a view change.
+    let view_distance = get_view_distance(player);
+    let new_cylindrical = Cylindrical::new(new_chunk_center, view_distance);
+
+    // Vanilla `ChunkMap.move` -> re-pair on moves, not only on a view change.
     let world = player.world();
-    world.entity_tracker.update_player_position(player, &world);
+    world
+        .entity_tracker
+        .update_player_position(player, &world, old_cylindrical != new_cylindrical);
 
     // This does break when a new player spawns
     // if old_cylindrical.center == new_chunk_center {
     //     return;
     // }
-
-    let view_distance = get_view_distance(player);
-    let new_cylindrical = Cylindrical::new(new_chunk_center, view_distance);
 
     if old_cylindrical == new_cylindrical {
         return;
@@ -140,6 +142,8 @@ pub fn update_position(player: &Arc<Player>) {
             .chunk_sender
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Before the first of the new chunks can go out: changes to it have to follow it.
+        player.watched_section.store(new_cylindrical);
         for pos in &unloading_chunks {
             sender.unload_chunk(&player.client, *pos);
         }
@@ -147,7 +151,6 @@ pub fn update_position(player: &Arc<Player>) {
             sender.enqueue_chunk(*pos);
         }
     }
-    player.watched_section.store(new_cylindrical);
 
     // Make sure the watched section and the chunk watcher updates are async atomic. We want to
     // ensure what we unload when the player disconnects is correct.

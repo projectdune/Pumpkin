@@ -5,6 +5,7 @@ use crate::ProtoChunk;
 use crate::chunk::format::LightContainer;
 use crate::chunk::io::LoadedData::Loaded;
 use crate::chunk::io::{FileIO, LoadedData, run_blocking};
+use crate::generation::generator::WorldGenerator;
 use crate::level::Level;
 use pumpkin_config::lighting::LightingEngineConfig;
 use pumpkin_data::chunk::ChunkStatus;
@@ -280,11 +281,14 @@ fn release_io(lock: &IOLock, positions: &[ChunkPos]) {
     lock.1.notify_waiters();
 }
 
+/// Brings a chunk to `stage`, or an empty one (`Cache::advance_empty`) to `empty_up_to` at once.
 pub fn run_generation(
     pos: ChunkPos,
     mut cache: Cache,
     stage: StagedChunkEnum,
+    empty_up_to: Option<StagedChunkEnum>,
     level: &Level,
+    generator: &WorldGenerator,
 ) -> RecvChunk {
     let portal = level.world_portal.load_full();
     let Some(portal_ref) = portal.as_deref() else {
@@ -297,12 +301,11 @@ pub fn run_generation(
     };
     // Run generation with panic catching
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        cache.advance(
-            stage,
-            &level.world_gen.load(),
-            portal_ref,
-            &level.lighting_config,
-        );
+        if let Some(target) = empty_up_to {
+            cache.advance_empty(target, generator, portal_ref, &level.lighting_config);
+        } else {
+            cache.advance(stage, generator, portal_ref, &level.lighting_config);
+        }
         cache // Return cache on success
     }));
 

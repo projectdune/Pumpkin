@@ -29,6 +29,7 @@ use pumpkin_util::math::vector2::Vector2;
 use super::{
     ChunkData, ChunkHeightmaps, ChunkLight, ChunkParsingError, ChunkSections,
     palette::{BiomePalette, BlockPalette},
+    tracked::{TrackedMutex, TrackedRwLock},
 };
 pub mod anvil;
 pub mod linear;
@@ -383,10 +384,10 @@ impl ChunkData {
             ChunkSections::build_random_tick_sections_cache(&block_palettes);
         let section = ChunkSections {
             count: block_palettes.len(),
-            block_sections: RwLock::new(block_palettes.into_boxed_slice()),
+            block_sections: TrackedRwLock::new(block_palettes.into_boxed_slice()),
             random_tick_sections: RwLock::new(random_tick_sections),
             randomly_ticking_mask: std::sync::atomic::AtomicU32::new(randomly_ticking_mask),
-            biome_sections: RwLock::new(biome_palettes.into_boxed_slice()),
+            biome_sections: TrackedRwLock::new(biome_palettes.into_boxed_slice()),
             min_y,
         };
 
@@ -474,20 +475,22 @@ impl ChunkData {
 
         Ok(Self {
             section,
-            heightmap: std::sync::Mutex::new(heightmaps),
+            heightmap: TrackedMutex::new(heightmaps),
             x: position.x,
             z: position.y,
             // This chunk is read from disk, so it has not been modified
             dirty: AtomicBool::new(false),
             block_ticks: ChunkTickScheduler::from_iter(block_ticks),
             fluid_ticks: ChunkTickScheduler::from_iter(fluid_ticks),
-            pending_block_entities: std::sync::Mutex::new(block_entities),
-            light_engine: std::sync::Mutex::new(light_engine),
+            pending_block_entities: TrackedMutex::new(block_entities),
+            light_engine: TrackedMutex::new(light_engine),
             light_populated: AtomicBool::new(light_correct),
             status,
             blending_data: None,
             inhabited_time: AtomicU64::new(root_tag.get_long("InhabitedTime").unwrap_or(0) as u64),
             custom_data: std::sync::Mutex::new(custom_data),
+            shared_packet: std::sync::Mutex::default(),
+            light_left_out: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -996,10 +999,10 @@ impl ChunkData {
             ChunkSections::build_random_tick_sections_cache(&block_palettes);
         let section = ChunkSections {
             count: block_palettes.len(),
-            block_sections: RwLock::new(block_palettes.into_boxed_slice()),
+            block_sections: TrackedRwLock::new(block_palettes.into_boxed_slice()),
             random_tick_sections: RwLock::new(random_tick_sections),
             randomly_ticking_mask: std::sync::atomic::AtomicU32::new(randomly_ticking_mask),
-            biome_sections: RwLock::new(biome_palettes.into_boxed_slice()),
+            biome_sections: TrackedRwLock::new(biome_palettes.into_boxed_slice()),
             min_y,
         };
         let light_engine = ChunkLight {
@@ -1132,19 +1135,21 @@ impl ChunkData {
 
         Ok(Self {
             section,
-            heightmap: std::sync::Mutex::new(heightmaps),
+            heightmap: TrackedMutex::new(heightmaps),
             x: position.x,
             z: position.y,
             dirty: AtomicBool::new(false),
             block_ticks: ChunkTickScheduler::from_iter(block_ticks),
             fluid_ticks: ChunkTickScheduler::from_iter(fluid_ticks),
-            pending_block_entities: std::sync::Mutex::new(block_entities),
-            light_engine: std::sync::Mutex::new(light_engine),
+            pending_block_entities: TrackedMutex::new(block_entities),
+            light_engine: TrackedMutex::new(light_engine),
             light_populated: AtomicBool::new(light_correct),
             status,
             blending_data: None,
             inhabited_time: AtomicU64::new(inhabited_time),
             custom_data: std::sync::Mutex::new(custom_data),
+            shared_packet: std::sync::Mutex::default(),
+            light_left_out: std::sync::atomic::AtomicU64::new(0),
         })
     }
 

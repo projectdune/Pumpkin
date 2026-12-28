@@ -9,29 +9,88 @@ use super::{
     LevelChannel,
 };
 use crate::chunk::io::Dirtiable;
-use crate::level::{Level, LoadedChunkChange, SyncChunk};
-use dashmap::DashMap;
+use crate::generation::generator::{ChunkArea, WorldGenerator};
+use crate::level::{Level, LoadedChunkChange, LoadedChunks, SyncChunk};
 use pumpkin_config::lighting::LightingEngineConfig;
-use pumpkin_util::math::vector2::Vector2;
 use slotmap::Key;
 use std::cmp::{Ordering, max};
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 use std::mem::swap;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::Duration;
 use tracing::{debug, error, info, trace, warn};
 
+/// How many threads each of the two pools below has.
+fn generation_threads() -> usize {
+    let cpus = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    (cpus / 2).clamp(2, 16)
+}
+
+/// Gives this thread about a tenth of the processor time of the server's other threads when there
+/// is not enough for all. With many new chunks at once these come later then, but the ticks and
+/// what players do go on.
+fn yield_to_other_threads() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: it takes no pointers. On Linux 0 stands for the calling thread only.
+    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) } != 0 {
+        debug!("Can't lower the priority of a chunk thread");
+    }
+}
+
+/// The threads that generate chunks, shared by every world. A server with one world per player
+/// would otherwise have more generation threads than all its other threads together, and more
+/// of them running at once than it has cores.
+///
+/// Worlds with a plugin's generator (`custom`) have a pool of their own: their threads wait
+/// while the plugin is busy, and what keeps it busy may be waiting for a chunk of another world.
+fn generation_pool(custom: bool) -> &'static rayon::ThreadPool {
+    fn build(name: &'static str) -> rayon::ThreadPool {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(generation_threads())
+            .thread_name(move |i| format!("{name}-{i}"))
+            .start_handler(|_| yield_to_other_threads())
+            .build()
+            .expect("Failed to build Chunk Generation ThreadPool")
+    }
+    static SERVER: LazyLock<rayon::ThreadPool> = LazyLock::new(|| build("ChunkGen"));
+    static PLUGINS: LazyLock<rayon::ThreadPool> = LazyLock::new(|| build("PluginChunkGen"));
+    if custom { &PLUGINS } else { &SERVER }
+}
+
+/// Runs `job` on the pool for the generator that `current` returns, and passes it that generator.
+fn spawn_generation(
+    current: impl Fn() -> Arc<WorldGenerator> + Send + 'static,
+    job: impl FnOnce(&WorldGenerator) + Send + 'static,
+) {
+    let is_custom = |generator: &WorldGenerator| matches!(generator, WorldGenerator::Custom(_));
+    let custom = is_custom(&current());
+    generation_pool(custom).spawn(move || {
+        let generator = current();
+        if !custom && is_custom(&generator) {
+            // The world got its plugin's generator while the job was waiting for a thread.
+            generation_pool(true).spawn(move || job(&generator));
+        } else {
+            job(&generator);
+        }
+    });
+}
+/// How far from a returned chunk a parked task can be to become ready: a task brings back the
+/// chunks around its own (1), and features wait for chunks up to 2 away.
+const WAITING_TASK_REACH: i32 = 3;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct TaskPriority {
+    /// Same for all tasks unless `Wanted::near_first`.
+    urgency: (i64, u8),
     stage: u8,
     x: i32,
     z: i32,
     eff_level: i8,
 }
 
-pub(crate) struct TaskHeapNode(TaskPriority, NodeKey);
+pub(crate) struct TaskHeapNode(pub(crate) TaskPriority, pub(crate) NodeKey);
 impl PartialEq for TaskHeapNode {
     fn eq(&self, other: &Self) -> bool {
         self.0 == other.0
@@ -55,18 +114,49 @@ impl Ord for TaskHeapNode {
     }
 }
 
+/// Which chunks of the world to finish first.
+#[derive(Default)]
+pub(crate) struct Wanted {
+    /// Chunks somebody is waiting for.
+    pub(crate) around: Vec<ChunkPos>,
+    /// Finish the chunks near players before starting on the ones further away. Otherwise every
+    /// chunk goes through a stage before any goes on to the next: features reach into the chunks
+    /// around them, and what they place there depends on the order. Only for generators where it
+    /// does not (`WorldGenerator::any_order`).
+    pub(crate) near_first: bool,
+}
+
+impl Wanted {
+    fn urgency(&self, eff_level: i8, task: &Node) -> (i64, u8) {
+        if self.near_first {
+            // Every second a task waits counts like one chunk closer, so that the far ones get their
+            // turn while somebody keeps moving. Of two equal ones, the one closest to a finished chunk.
+            (
+                i64::from(task.asked) + i64::from(eff_level),
+                u8::MAX - task.stage as u8,
+            )
+        } else {
+            (0, 0)
+        }
+    }
+}
+
 pub struct GenerationSchedule {
     queue: BinaryHeap<TaskHeapNode>,
     graph: DAG,
 
     last_level: ChunkLevel,
-    last_high_priority: Vec<ChunkPos>,
+    wanted: Wanted,
+    /// See `WorldGenerator::built_area`.
+    built_area: Option<ChunkArea>,
     send_level: Arc<LevelChannel>,
 
-    public_chunk_map: Arc<DashMap<Vector2<i32>, SyncChunk>>,
+    public_chunk_map: Arc<LoadedChunks>,
     loaded_chunk_changes: Arc<crossbeam::queue::SegQueue<LoadedChunkChange>>,
-    chunk_map: HashMap<ChunkPos, ChunkHolder>,
+    chunk_map: HashMapType<ChunkPos, ChunkHolder>,
     unload_chunks: HashSetType<ChunkPos>,
+    /// Levels or chunks changed since the last periodic `garbage_collect_dependencies`.
+    changed: bool,
 
     /// Tasks that are graph-ready (`in_degree` == 0) but cannot yet run because
     /// one or more of their required neighbor chunks haven't been delivered yet.
@@ -84,7 +174,6 @@ pub struct GenerationSchedule {
     listener: Arc<ChunkListener>,
     lighting_config: LightingEngineConfig,
     last_unload: std::time::Instant,
-    generation_pool: Arc<rayon::ThreadPool>,
 }
 
 impl GenerationSchedule {
@@ -140,31 +229,25 @@ impl GenerationSchedule {
             io_lock.clone(),
         ));
 
-        let cpus = thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        let gen_threads = (cpus / 2).clamp(2, 16);
-        let generation_pool = Arc::new(
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(gen_threads)
-                .thread_name(|i| format!("ChunkGen-{i}"))
-                .build()
-                .expect("Failed to build Chunk Generation ThreadPool"),
-        );
-        let max_in_flight = (gen_threads * 2) as u16;
+        let max_in_flight = (generation_threads() * 2) as u16;
 
         let level_sched = level;
         let lighting_config = level_sched.lighting_config;
         let handle = thread::Builder::new()
             .name("Schedule".to_string())
             .spawn(move || {
+                yield_to_other_threads();
                 let scheduler = Self {
                     queue: BinaryHeap::new(),
                     graph: DAG::default(),
                     last_level: ChunkLevel::default(),
-                    last_high_priority: Vec::new(),
+                    wanted: Wanted::default(),
+                    built_area: None,
                     send_level: level_channel,
                     public_chunk_map: level_sched.loaded_chunks.clone(),
                     loaded_chunk_changes: level_sched.loaded_chunk_changes.clone(),
                     unload_chunks: HashSetType::default(),
+                    changed: false,
                     waiting_for_chunks: HashSetType::default(),
                     io_lock,
                     running_task_count: 0,
@@ -175,10 +258,9 @@ impl GenerationSchedule {
                     io_write: send_write_io,
                     send_chunk,
                     listener,
-                    chunk_map: HashMap::default(),
+                    chunk_map: HashMapType::default(),
                     lighting_config,
                     last_unload: std::time::Instant::now(),
-                    generation_pool,
                 };
                 scheduler.work(&level_sched);
             })
@@ -219,12 +301,12 @@ impl GenerationSchedule {
         }
     }
 
-    fn calc_priority(
+    pub(crate) fn calc_priority(
         last_level: &ChunkLevel,
-        last_high_priority: &[ChunkPos],
-        pos: ChunkPos,
-        stage: StagedChunkEnum,
+        wanted: &Wanted,
+        task: &Node,
     ) -> TaskPriority {
+        let Node { pos, stage, .. } = *task;
         let max_r = match stage {
             StagedChunkEnum::Full | StagedChunkEnum::Spawn => 0,
             StagedChunkEnum::Lighting | StagedChunkEnum::Features => 1,
@@ -247,22 +329,25 @@ impl GenerationSchedule {
         }
         if eff_level == ChunkLoading::MAX_LEVEL {
             return TaskPriority {
+                urgency: wanted.urgency(127, task),
                 eff_level: 127,
                 stage: stage as u8,
                 x: pos.x,
                 z: pos.y,
             };
         }
-        if !last_high_priority.is_empty() {
+        if !wanted.around.is_empty() {
             let mut min_dst = i32::MAX;
-            for i in last_high_priority {
+            for i in &wanted.around {
                 let dst = max((i.x - pos.x).abs(), (i.y - pos.y).abs());
                 min_dst = min_dst.min(dst);
                 if dst <= StagedChunkEnum::FULL_RADIUS
                     && stage <= StagedChunkEnum::FULL_DEPENDENCIES[dst as usize]
                 {
+                    let eff_level = eff_level.saturating_sub(100).saturating_add(dst as i8);
                     return TaskPriority {
-                        eff_level: eff_level.saturating_sub(100).saturating_add(dst as i8),
+                        urgency: wanted.urgency(eff_level, task),
+                        eff_level,
                         stage: stage as u8,
                         x: pos.x,
                         z: pos.y,
@@ -272,6 +357,7 @@ impl GenerationSchedule {
             eff_level = eff_level.saturating_add(min_dst.min(60) as i8);
         }
         TaskPriority {
+            urgency: wanted.urgency(eff_level, task),
             eff_level,
             stage: stage as u8,
             x: pos.x,
@@ -286,12 +372,7 @@ impl GenerationSchedule {
         let mut tasks: Vec<_> = self.queue.drain().collect();
         for i in &mut tasks {
             if let Some(node) = self.graph.nodes.get(i.1) {
-                i.0 = Self::calc_priority(
-                    &self.last_level,
-                    &self.last_high_priority,
-                    node.pos,
-                    node.stage,
-                );
+                i.0 = Self::calc_priority(&self.last_level, &self.wanted, node);
             }
         }
         self.queue = BinaryHeap::from(tasks);
@@ -301,9 +382,9 @@ impl GenerationSchedule {
     pub(crate) fn restore_ready_tasks(
         graph: &mut DAG,
         queue: &mut BinaryHeap<TaskHeapNode>,
-        chunk_map: &HashMap<ChunkPos, ChunkHolder>,
+        chunk_map: &HashMapType<ChunkPos, ChunkHolder>,
         last_level: &ChunkLevel,
-        last_high_priority: &[ChunkPos],
+        wanted: &Wanted,
         waiting_for_chunks: &HashSetType<NodeKey>,
     ) -> usize {
         debug_assert!(queue.is_empty());
@@ -334,7 +415,7 @@ impl GenerationSchedule {
             }
 
             if node.in_degree == 0 && !node.in_queue {
-                ready.push((key, node.pos, node.stage));
+                ready.push(key);
             }
         }
 
@@ -355,12 +436,7 @@ impl GenerationSchedule {
                     {
                         target_node.in_queue = true;
                         queue.push(TaskHeapNode(
-                            Self::calc_priority(
-                                last_level,
-                                last_high_priority,
-                                target_node.pos,
-                                target_node.stage,
-                            ),
+                            Self::calc_priority(last_level, wanted, target_node),
                             cur.to,
                         ));
                     }
@@ -369,14 +445,14 @@ impl GenerationSchedule {
             }
         }
 
-        for (key, pos, stage) in ready {
+        for key in ready {
             if let Some(node) = graph.nodes.get_mut(key)
                 && node.in_degree == 0
                 && !node.in_queue
             {
                 node.in_queue = true;
                 queue.push(TaskHeapNode(
-                    Self::calc_priority(last_level, last_high_priority, pos, stage),
+                    Self::calc_priority(last_level, wanted, node),
                     key,
                 ));
             }
@@ -397,7 +473,7 @@ impl GenerationSchedule {
         graph: &mut DAG,
         queue: &mut BinaryHeap<TaskHeapNode>,
         last_level: &ChunkLevel,
-        last_high_priority: &[ChunkPos],
+        wanted: &Wanted,
         dependency_task: NodeKey,
         chunk_pos: ChunkPos,
         holder: &mut ChunkHolder,
@@ -476,12 +552,7 @@ impl GenerationSchedule {
             {
                 n.in_queue = true;
                 queue.push(TaskHeapNode(
-                    Self::calc_priority(
-                        last_level,
-                        last_high_priority,
-                        chunk_pos,
-                        StagedChunkEnum::from(start as u8),
-                    ),
+                    Self::calc_priority(last_level, wanted, n),
                     entry_task,
                 ));
             }
@@ -511,7 +582,7 @@ impl GenerationSchedule {
     }
 
     pub(crate) fn is_features_order_ready(
-        chunk_map: &HashMap<ChunkPos, ChunkHolder>,
+        chunk_map: &HashMapType<ChunkPos, ChunkHolder>,
         pos: ChunkPos,
     ) -> bool {
         for dx in -2..=2 {
@@ -533,7 +604,63 @@ impl GenerationSchedule {
         true
     }
 
+    /// Whether a chunk can get all its stages up to `target` at once (`Cache::advance_empty`):
+    /// there is nothing in it or next to it, neither from the generator, nor from disk, nor from
+    /// a player who already built in a finished chunk. `None` while that isn't known yet.
+    pub(crate) fn is_empty_up_to(
+        chunk_map: &HashMapType<ChunkPos, ChunkHolder>,
+        built_area: Option<ChunkArea>,
+        pos: ChunkPos,
+        target: StagedChunkEnum,
+    ) -> Option<bool> {
+        if built_area.is_none_or(|area| area.is_near(pos))
+            || !chunk_map.get(&pos).is_some_and(|holder| holder.fresh)
+        {
+            return Some(false);
+        }
+        if target < StagedChunkEnum::Lighting {
+            return Some(true);
+        }
+        let mut known = true;
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                let Some(holder) = chunk_map.get(&pos.add_raw(dx, dz)) else {
+                    return Some(false);
+                };
+                if holder.current_stage != StagedChunkEnum::None {
+                    if !holder.fresh {
+                        return Some(false);
+                    }
+                    if holder.current_stage == StagedChunkEnum::Full {
+                        match &holder.chunk {
+                            Some(Chunk::Level(chunk)) if chunk.section.is_untouched_air() => {}
+                            Some(_) => return Some(false),
+                            // Another chunk's job has it.
+                            None => known = false,
+                        }
+                    }
+                } else if holder.target_stage.max(holder.dependency_stage) == StagedChunkEnum::None
+                {
+                    // Nothing loads it.
+                    return Some(false);
+                } else {
+                    known = false;
+                }
+            }
+        }
+        known.then_some(true)
+    }
+
     fn is_task_ready(&self, pos: ChunkPos, stage: StagedChunkEnum) -> bool {
+        let Some(holder) = self.chunk_map.get(&pos) else {
+            return false;
+        };
+        let target = holder.target_stage.max(holder.dependency_stage);
+        match Self::is_empty_up_to(&self.chunk_map, self.built_area, pos, target) {
+            Some(true) => return holder.chunk.is_some(),
+            Some(false) => {}
+            None => return false,
+        }
         let read_radius = stage.get_read_radius();
         let chunks_present = (-read_radius..=read_radius).all(|dx| {
             (-read_radius..=read_radius).all(|dy| {
@@ -546,6 +673,7 @@ impl GenerationSchedule {
             return false;
         }
         if stage == StagedChunkEnum::Features
+            && !self.wanted.near_first
             && !Self::is_features_order_ready(&self.chunk_map, pos)
         {
             return false;
@@ -555,16 +683,32 @@ impl GenerationSchedule {
 
     /// Check if any tasks parked in `waiting_for_chunks` now have all their neighbor
     /// chunk data available, and re-queue them if so.
-    /// Must be called after every `receive_chunk` call.
     fn check_waiting_tasks(&mut self) {
-        if self.waiting_for_chunks.is_empty() {
-            return;
-        }
+        self.recheck_waiting_tasks(self.waiting_for_chunks.iter().copied().collect());
+    }
 
+    /// `check_waiting_tasks` after a chunk came back: only tasks around it can be ready now.
+    /// Looking at all of them for every chunk made a loading world cost the square of its size.
+    fn check_waiting_tasks_near(&mut self, pos: ChunkPos) {
+        let near = |key: &NodeKey| {
+            self.graph.nodes.get(*key).is_none_or(|node| {
+                (node.pos.x - pos.x).abs() <= WAITING_TASK_REACH
+                    && (node.pos.y - pos.y).abs() <= WAITING_TASK_REACH
+            })
+        };
+        let waiting = self
+            .waiting_for_chunks
+            .iter()
+            .copied()
+            .filter(near)
+            .collect();
+        self.recheck_waiting_tasks(waiting);
+    }
+
+    fn recheck_waiting_tasks(&mut self, waiting_keys: Vec<NodeKey>) {
         let mut now_ready: Vec<NodeKey> = Vec::new();
         let mut stale: Vec<NodeKey> = Vec::new();
 
-        let waiting_keys: Vec<NodeKey> = self.waiting_for_chunks.iter().copied().collect();
         for node_key in waiting_keys {
             let Some(node) = self.graph.nodes.get(node_key) else {
                 self.waiting_for_chunks.remove(&node_key);
@@ -603,8 +747,7 @@ impl GenerationSchedule {
                 && !n.in_queue
             {
                 n.in_queue = true;
-                let priority =
-                    Self::calc_priority(&self.last_level, &self.last_high_priority, n.pos, n.stage);
+                let priority = Self::calc_priority(&self.last_level, &self.wanted, n);
                 self.queue.push(TaskHeapNode(priority, node_key));
             }
         }
@@ -615,8 +758,9 @@ impl GenerationSchedule {
         if new_data.0.is_none() && new_data.1.is_none() {
             return false;
         }
+        self.changed = true;
         if let Some(high_priority) = new_data.1 {
-            self.last_high_priority = high_priority;
+            self.wanted.around = high_priority;
             self.queue_dirty = true;
         }
         let Some(new_level) = new_data.0 else {
@@ -701,7 +845,7 @@ impl GenerationSchedule {
                             &mut self.graph,
                             &mut self.queue,
                             &self.last_level,
-                            &self.last_high_priority,
+                            &self.wanted,
                             task,
                             pos,
                             &mut holder,
@@ -738,12 +882,7 @@ impl GenerationSchedule {
                     if node.in_degree == 0 && !node.in_queue {
                         node.in_queue = true;
                         self.queue.push(TaskHeapNode(
-                            Self::calc_priority(
-                                &new_level.1,
-                                &self.last_high_priority,
-                                pos,
-                                node.stage,
-                            ),
+                            Self::calc_priority(&new_level.1, &self.wanted, node),
                             task,
                         ));
                     }
@@ -759,7 +898,7 @@ impl GenerationSchedule {
                 &mut self.graph,
                 &mut self.queue,
                 &new_level.1,
-                &self.last_high_priority,
+                &self.wanted,
                 dep_task,
                 pos,
                 &mut holder,
@@ -1058,6 +1197,7 @@ impl GenerationSchedule {
         let Some(old) = self.graph.nodes.remove(node) else {
             return;
         };
+        self.changed = true;
         let mut edge = old.edge;
         while !edge.is_null() {
             let cur = self.graph.edges.remove(edge).expect("edge exists");
@@ -1066,12 +1206,7 @@ impl GenerationSchedule {
                 node.in_degree -= 1;
                 if node.in_degree == 0 && !node.in_queue {
                     self.queue.push(TaskHeapNode(
-                        Self::calc_priority(
-                            &self.last_level,
-                            &self.last_high_priority,
-                            node.pos,
-                            node.stage,
-                        ),
+                        Self::calc_priority(&self.last_level, &self.wanted, node),
                         cur.to,
                     ));
                     node.in_queue = true;
@@ -1096,6 +1231,7 @@ impl GenerationSchedule {
 
     #[expect(clippy::too_many_lines)]
     fn receive_chunk(&mut self, pos: ChunkPos, data: RecvChunk) {
+        self.changed = true;
         match data {
             RecvChunk::IO(chunk) => {
                 let mut holder = self.chunk_map.remove(&pos).expect("holder exists");
@@ -1110,6 +1246,7 @@ impl GenerationSchedule {
                 let stage = StagedChunkEnum::from(chunk.get_stage_id());
                 self.drop_satisfied_tasks(&mut holder, stage);
                 holder.current_stage = stage;
+                holder.fresh = stage == StagedChunkEnum::Empty;
                 debug_assert!(self.graph.nodes.contains_key(holder.occupied));
                 self.drop_node(holder.occupied);
                 holder.occupied = NodeKey::null();
@@ -1146,7 +1283,7 @@ impl GenerationSchedule {
                 self.chunk_map.insert(pos, holder);
 
                 // A new chunk arrived — unblock any waiting generation tasks
-                self.check_waiting_tasks();
+                self.check_waiting_tasks_near(pos);
             }
             RecvChunk::Generation(data) => {
                 let mut dx = 0;
@@ -1159,7 +1296,10 @@ impl GenerationSchedule {
                                 self.chunk_map.remove(&new_pos).expect("holder exists");
                             let stage = StagedChunkEnum::Full;
                             if new_pos == pos {
-                                if holder.current_stage != StagedChunkEnum::Spawn {
+                                let from_any_stage =
+                                    self.built_area.is_some_and(|area| !area.is_near(pos));
+                                if holder.current_stage != StagedChunkEnum::Spawn && !from_any_stage
+                                {
                                     warn!(
                                         "receive_chunk(Level): holder at {:?} for pos {:?} expected {:?}; aligning",
                                         holder.current_stage,
@@ -1259,7 +1399,7 @@ impl GenerationSchedule {
                 }
 
                 // Neighbor chunks returned to holders — unblock waiting tasks
-                self.check_waiting_tasks();
+                self.check_waiting_tasks_near(pos);
             }
             RecvChunk::GenerationFailure {
                 pos: fail_pos,
@@ -1307,15 +1447,12 @@ impl GenerationSchedule {
                         let first_task = holder.tasks[StagedChunkEnum::None as usize + 1];
                         if let Some(node) = self.graph.nodes.get_mut(first_task) {
                             node.in_queue = true;
+                            let mut priority =
+                                Self::calc_priority(&self.last_level, &self.wanted, node);
+                            // Counts only without `near_first`: there `urgency` decides.
+                            priority.eff_level = priority.eff_level.saturating_sub(50);
+                            self.queue.push(TaskHeapNode(priority, first_task));
                         }
-                        let mut priority = Self::calc_priority(
-                            &self.last_level,
-                            &self.last_high_priority,
-                            pos,
-                            StagedChunkEnum::from(1),
-                        );
-                        priority.eff_level = priority.eff_level.saturating_sub(50);
-                        self.queue.push(TaskHeapNode(priority, first_task));
                     }
 
                     self.chunk_map.insert(pos, holder);
@@ -1355,6 +1492,16 @@ impl GenerationSchedule {
                 break;
             }
 
+            let generator = level.world_gen();
+            let (near_first, built_area) = (generator.any_order(), generator.built_area());
+            drop(generator);
+            if self.wanted.near_first != near_first || self.built_area != built_area {
+                self.wanted.near_first = near_first;
+                self.built_area = built_area;
+                self.queue_dirty = true;
+                self.check_waiting_tasks();
+            }
+
             // 1. Get latest world state (player moves, etc)
             if self.resort_work(self.send_level.get()) {
                 self.garbage_collect_dependencies();
@@ -1366,7 +1513,10 @@ impl GenerationSchedule {
             // This must run even when the queue is empty: `garbage_collect_dependencies`
             // is what puts stale dependency holders into the queue in the first place.
             if self.last_unload.elapsed() >= std::time::Duration::from_secs(1) {
-                self.garbage_collect_dependencies();
+                // It looks at every chunk of the world: not worth it when nothing happened.
+                if std::mem::take(&mut self.changed) || !self.unload_chunks.is_empty() {
+                    self.garbage_collect_dependencies();
+                }
                 self.process_unload_queue();
                 self.check_waiting_tasks();
                 self.last_unload = std::time::Instant::now();
@@ -1394,6 +1544,13 @@ impl GenerationSchedule {
                 }
 
                 if self.running_task_count >= self.max_in_flight {
+                    self.queue.push(task);
+                    break 'out2;
+                }
+
+                let generator = level.world_gen();
+                if generator.built_area() != self.built_area {
+                    // The world got another generator: the loop starts over with that one.
                     self.queue.push(task);
                     break 'out2;
                 }
@@ -1502,8 +1659,6 @@ impl GenerationSchedule {
                             break 'out2;
                         }
 
-                        let write_radius = node.stage.get_write_radius();
-
                         // Pre-validate that every chunk in the read area has its data present
                         // (and higher-priority overlapping Features tasks have finished)
                         // before we snapshot neighbors or swap the write area out.
@@ -1512,15 +1667,24 @@ impl GenerationSchedule {
                                 n.in_queue = false;
                                 n.in_flight = false;
                             }
+                            // Its chunks can only arrive through `receive_chunk`, which looks at the
+                            // parked tasks around them.
                             self.waiting_for_chunks.insert(task.1);
-                            // Close the TOCTOU window: the chunk we're waiting for may
-                            // have arrived in the recv_chunk drain that happened earlier
-                            // in this same loop iteration, before this task was parked.
-                            // If so, check_waiting_tasks() will immediately re-queue it
-                            // so it isn't stranded with running_task_count==0.
-                            self.check_waiting_tasks();
                             continue;
                         }
+
+                        let empty_up_to = (Self::is_empty_up_to(
+                            &self.chunk_map,
+                            self.built_area,
+                            node.pos,
+                            effective_target,
+                        ) == Some(true))
+                        .then_some(effective_target);
+                        let write_radius = if empty_up_to.is_some() {
+                            0
+                        } else {
+                            node.stage.get_write_radius()
+                        };
 
                         let mut cache = Cache::new(
                             node.pos.x - write_radius,
@@ -1528,7 +1692,7 @@ impl GenerationSchedule {
                             write_radius << 1 | 1,
                         );
 
-                        if node.stage == StagedChunkEnum::Surface {
+                        if node.stage == StagedChunkEnum::Surface && empty_up_to.is_none() {
                             let mut neighborhood =
                                 SurfaceBiomeNeighborhood::new(node.pos.x, node.pos.y);
                             for dx in -1..=1 {
@@ -1617,12 +1781,23 @@ impl GenerationSchedule {
                         let send_chunk = self.send_chunk.clone();
                         let level = level.clone();
 
-                        self.generation_pool.spawn(move || {
-                            let result = crate::chunk_system::worker_logic::run_generation(
-                                pos, cache, stage, &level,
-                            );
-                            let _ = send_chunk.send((pos, result));
-                        });
+                        // An empty chunk's job is right only with the generator that leaves it empty.
+                        let fixed = empty_up_to.map(|_| generator);
+                        let generator_of = level.clone();
+                        spawn_generation(
+                            move || fixed.clone().unwrap_or_else(|| generator_of.world_gen()),
+                            move |generator| {
+                                let result = crate::chunk_system::worker_logic::run_generation(
+                                    pos,
+                                    cache,
+                                    stage,
+                                    empty_up_to,
+                                    &level,
+                                    generator,
+                                );
+                                let _ = send_chunk.send((pos, result));
+                            },
+                        );
                     }
                 }
             }
@@ -1667,7 +1842,7 @@ impl GenerationSchedule {
                             &mut self.queue,
                             &self.chunk_map,
                             &self.last_level,
-                            &self.last_high_priority,
+                            &self.wanted,
                             &self.waiting_for_chunks,
                         )
                     } else {
@@ -1820,5 +1995,93 @@ impl GenerationSchedule {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{generation_threads, spawn_generation};
+    use crate::generation::generator::{CustomChunkGenerator, WorldGenerator, flat::FlatGenerator};
+    use pumpkin_data::dimension::Dimension;
+    use pumpkin_util::world_seed::Seed;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::thread::current;
+    use std::time::Duration;
+
+    const PATIENCE: Duration = Duration::from_secs(20);
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_generation_threads_give_way() {
+        // SAFETY: it takes no pointers. On Linux 0 stands for the calling thread only.
+        let priority = || unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        let own = priority();
+        for custom in [false, true] {
+            assert_eq!(super::generation_pool(custom).install(priority), 10);
+        }
+        assert_eq!(priority(), own);
+    }
+
+    struct Plugin;
+    impl CustomChunkGenerator for Plugin {
+        fn dimension(&self) -> &Dimension {
+            &Dimension::OVERWORLD
+        }
+        fn seed(&self) -> u64 {
+            0
+        }
+    }
+
+    fn plugin() -> Arc<WorldGenerator> {
+        Arc::new(WorldGenerator::Custom(Arc::new(Plugin)))
+    }
+
+    fn flat() -> Arc<WorldGenerator> {
+        let generator = FlatGenerator::new(
+            Seed(0),
+            Dimension::OVERWORLD,
+            Vec::new(),
+            "minecraft:plains".to_string(),
+        );
+        Arc::new(WorldGenerator::Flat(Box::new(generator)))
+    }
+
+    #[test]
+    fn plugin_worlds_waiting_for_their_plugin_do_not_hold_up_other_worlds() {
+        let (release, wait) = crossbeam::channel::bounded::<()>(0);
+        for _ in 0..generation_threads() {
+            let wait = wait.clone();
+            spawn_generation(plugin, move |_| {
+                let _ = wait.recv_timeout(PATIENCE);
+            });
+        }
+        let (done, result) = mpsc::channel();
+        spawn_generation(flat, move |_| done.send(()).unwrap());
+        assert_eq!(result.recv_timeout(PATIENCE / 2), Ok(()));
+        drop(release);
+    }
+
+    #[test]
+    fn a_world_that_got_a_plugins_generator_meanwhile_moves_to_the_other_pool() {
+        let asked = AtomicBool::new(false);
+        let (done, result) = mpsc::channel();
+        spawn_generation(
+            move || {
+                if asked.swap(true, Ordering::Relaxed) {
+                    plugin()
+                } else {
+                    flat()
+                }
+            },
+            move |generator| {
+                let is_custom = matches!(generator, WorldGenerator::Custom(_));
+                let thread = current().name().map(str::to_owned);
+                done.send((is_custom, thread)).unwrap();
+            },
+        );
+        let (is_custom, thread) = result.recv_timeout(PATIENCE).unwrap();
+        assert!(is_custom);
+        assert!(thread.unwrap().starts_with("PluginChunkGen"));
     }
 }

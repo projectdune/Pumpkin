@@ -20,6 +20,9 @@ use std::num::NonZero;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 mod categories;
+mod component_patch;
+
+pub use component_patch::{ComponentPatch, ComponentPatchEntry};
 
 /// The outcome of a [`ItemStack::damage_item`] call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,7 +42,7 @@ pub enum DamageResult {
 pub struct ItemStack {
     pub item_count: u8,
     pub item: &'static Item,
-    pub patch: Vec<(DataComponent, Option<Box<dyn DataComponentImpl>>)>,
+    pub patch: ComponentPatch,
 
     // unique ID for Bedrock network; don't serialize
     // Should always be a positive value for non-empty stacks
@@ -103,7 +106,7 @@ impl ItemStack {
         Self {
             item_count,
             item,
-            patch: Vec::new(),
+            patch: ComponentPatch::EMPTY,
 
             uid: ITEM_STACK_ID_GEN.next_id(),
         }
@@ -113,12 +116,12 @@ impl ItemStack {
     pub fn new_with_component(
         item_count: u8,
         item: &'static Item,
-        component: Vec<(DataComponent, Option<Box<dyn DataComponentImpl>>)>,
+        component: Vec<ComponentPatchEntry>,
     ) -> Self {
         Self {
             item_count,
             item,
-            patch: component,
+            patch: component.into(),
 
             uid: ITEM_STACK_ID_GEN.next_id(),
         }
@@ -132,7 +135,7 @@ impl ItemStack {
         Self {
             item_count,
             item,
-            patch: Vec::new(),
+            patch: ComponentPatch::EMPTY,
 
             uid: match NonZero::new(1) {
                 Some(v) => v,
@@ -264,7 +267,7 @@ impl ItemStack {
     pub const EMPTY: &'static Self = &Self {
         item_count: 0,
         item: &Item::AIR,
-        patch: Vec::new(),
+        patch: ComponentPatch::EMPTY,
 
         uid: NonZero::<i32>::MIN, // white lie - Bedrock `uid` is never sent if the stack is empty
     };
@@ -715,6 +718,10 @@ impl ItemStack {
             return false;
         }
 
+        if self.patch.is_shared_with(&other.patch) {
+            return true;
+        }
+
         if self.patch.len() != other.patch.len() {
             return false;
         }
@@ -893,6 +900,38 @@ mod tests {
     /// Helper: creates a fresh Iron Sword (max_damage 250, damage 0).
     fn iron_sword() -> ItemStack {
         ItemStack::new(1, &Item::IRON_SWORD)
+    }
+
+    #[test]
+    fn copies_share_components_until_one_changes() {
+        let mut original = ItemStack::new(1, &Item::DIAMOND_PICKAXE);
+        original.set_lore(vec![pumpkin_util::text::TextComponent::text("first")]);
+        let mut copy = original.clone();
+        assert!(original.patch.is_shared_with(&copy.patch));
+        assert!(original.are_equal(&copy));
+
+        copy.add_lore(pumpkin_util::text::TextComponent::text("second"));
+
+        assert!(!original.patch.is_shared_with(&copy.patch));
+        assert!(!original.are_equal(&copy));
+        let lines = |stack: &ItemStack| {
+            stack
+                .get_data_component::<crate::data_component_impl::LoreImpl>()
+                .map_or(0, |lore| lore.lines.len())
+        };
+        assert_eq!((lines(&original), lines(&copy)), (1, 2));
+    }
+
+    #[test]
+    fn equal_components_do_not_have_to_be_shared() {
+        let named = || {
+            let mut stack = ItemStack::new(1, &Item::DIAMOND_PICKAXE);
+            stack.set_lore(vec![pumpkin_util::text::TextComponent::text("same")]);
+            stack
+        };
+        let (one, other) = (named(), named());
+        assert!(!one.patch.is_shared_with(&other.patch));
+        assert!(one.are_equal(&other));
     }
 
     #[test]

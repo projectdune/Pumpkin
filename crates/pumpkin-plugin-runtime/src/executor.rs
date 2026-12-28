@@ -389,6 +389,11 @@ enum ControlMessage {
 }
 
 type ReentrySender<T> = mpsc::Sender<Box<dyn GuestStoreJob<T>>>;
+/// Where the callbacks of one host operation arrive, for as long as the registration lives.
+type ReentryChannel<T> = (
+    ReentryRegistration<T>,
+    mpsc::Receiver<Box<dyn GuestStoreJob<T>>>,
+);
 
 struct ReentryScope<T> {
     id: u64,
@@ -458,13 +463,7 @@ impl<T> ReentryState<T> {
         }
     }
 
-    fn register(
-        self: &Arc<Self>,
-        context: ReentryContext,
-    ) -> (
-        ReentryRegistration<T>,
-        mpsc::Receiver<Box<dyn GuestStoreJob<T>>>,
-    ) {
+    fn register(self: &Arc<Self>, context: ReentryContext) -> ReentryChannel<T> {
         let scope_id = self.next_scope_id.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = mpsc::channel(REENTRY_QUEUE_CAPACITY);
         let mut scopes = self
@@ -803,7 +802,8 @@ where
     {
         self.ensure_sequential()?;
         let context = self.next_reentry_context()?;
-        self.pump_reentry_with_context(store, context, future).await
+        let channel = self.shared.reentry.register(context);
+        Self::pump_reentry_with_context(store, context, channel, future).await
     }
 
     /// Pumping only works when guest calls run one at a time. Checked before any work starts, so a
@@ -829,16 +829,15 @@ where
     }
 
     async fn pump_reentry_with_context<R, S, F>(
-        &self,
         store: &mut S,
         context: ReentryContext,
+        (mut registration, mut receiver): ReentryChannel<T>,
         future: F,
     ) -> wasmtime::Result<R>
     where
         S: AsContextMut<Data = T> + Send,
         F: Future<Output = R> + Send,
     {
-        let (mut registration, mut receiver) = self.shared.reentry.register(context);
         let scoped_future = scope(context, future);
         tokio::pin!(scoped_future);
 
@@ -869,6 +868,9 @@ where
     {
         self.ensure_sequential()?;
         let context = self.next_reentry_context()?;
+        // Before the operation starts: it runs on another thread, and a callback it makes before the
+        // channel is there would queue behind the very call that waits for it, for ever.
+        let channel = self.shared.reentry.register(context);
         let (result, receiver) = oneshot::channel();
         self.shared
             .spawner
@@ -883,7 +885,7 @@ where
                 ))
             })?;
 
-        self.pump_reentry_with_context(store, context, receiver)
+        Self::pump_reentry_with_context(store, context, channel, receiver)
             .await?
             .map_err(|_| {
                 wasmtime::Error::msg("Synchronous Wasm plugin host operation did not complete")

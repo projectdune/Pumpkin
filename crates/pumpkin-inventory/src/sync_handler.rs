@@ -245,8 +245,13 @@ impl TrackedStack {
     /// Updates the tracked state to the actual stack if they match.
     //FIX Methods named `is_*` normally take self by reference or no self. Consider choosing a less ambiguous name.
     pub fn is_in_sync(&mut self, actual_stack: &ItemStack) -> bool {
-        if let Some(stack) = &self.received_stack {
-            return stack.are_equal(actual_stack);
+        if let Some(stack) = &mut self.received_stack {
+            let equal = stack.are_equal(actual_stack);
+            if equal {
+                // Equal, but maybe not the same object: the next comparison is then a cheap one.
+                stack.patch.clone_from(&actual_stack.patch);
+            }
+            return equal;
         } else if let Some(hash) = &self.received_hash
             && hash.hash_equals(actual_stack)
         {
