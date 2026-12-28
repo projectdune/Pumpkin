@@ -492,7 +492,7 @@ impl ClientPacket for CRecipeBookAdd<'_> {
         static WRITTEN: LazyLock<Mutex<Written>> = LazyLock::new(Mutex::default);
 
         if !self.dynamic_recipes.is_empty() {
-            return self.write_recipes(write, version);
+            return self.write_recipes(write, *version);
         }
         let key = (self.replace, *version);
         let written = || WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -501,7 +501,7 @@ impl ClientPacket for CRecipeBookAdd<'_> {
             bytes
         } else {
             let mut bytes = Vec::new();
-            self.write_recipes(&mut bytes, version)?;
+            self.write_recipes(&mut bytes, *version)?;
             let bytes: Arc<[u8]> = bytes.into();
             written().insert(key, bytes.clone());
             bytes
@@ -515,7 +515,7 @@ impl CRecipeBookAdd<'_> {
     fn write_recipes(
         &self,
         mut write: impl Write,
-        version: &JavaMinecraftVersion,
+        version: JavaMinecraftVersion,
     ) -> Result<(), WritingError> {
         // Station items (these IDs are stable across all versions we support)
         let crafting_table = Item::from_registry_key("crafting_table")
@@ -575,7 +575,7 @@ impl CRecipeBookAdd<'_> {
             let written = write_entry(
                 &mut write,
                 display_id,
-                *version,
+                version,
                 group_id,
                 flags,
                 crafting_table,
@@ -621,7 +621,7 @@ impl CRecipeBookAdd<'_> {
             write_entry(
                 &mut write,
                 display_id,
-                *version,
+                version,
                 group_id,
                 flags,
                 crafting_table,
@@ -658,7 +658,7 @@ impl CRecipeBookAdd<'_> {
                     write_dynamic_crafting_entry(
                         &mut write,
                         display_id,
-                        *version,
+                        version,
                         group_id,
                         flags,
                         crafting_table,
@@ -708,7 +708,7 @@ impl CRecipeBookAdd<'_> {
                     write_dynamic_cooking_entry(
                         &mut write,
                         display_id,
-                        *version,
+                        version,
                         group_id,
                         flags,
                         station,
@@ -1020,7 +1020,7 @@ mod tests {
         ] {
             let packet = CRecipeBookAdd::new(replace, &[]);
             let mut new = Vec::new();
-            packet.write_recipes(&mut new, &version).unwrap();
+            packet.write_recipes(&mut new, version).unwrap();
             for _ in 0..2 {
                 let mut sent = Vec::new();
                 packet.write_packet_data(&mut sent, &version).unwrap();

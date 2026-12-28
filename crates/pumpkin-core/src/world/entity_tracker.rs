@@ -1,5 +1,5 @@
 use std::collections::hash_map::Entry;
-use std::num::NonZero;
+use std::num::{NonZero, NonZeroI32};
 use std::sync::atomic::{
     AtomicBool, AtomicU32,
     Ordering::{self, Relaxed},
@@ -462,7 +462,7 @@ impl TrackedEntity {
         let dz = player_pos.z - entity_pos.z;
         let dist_sq = dx.mul_add(dx, dz * dz);
 
-        let player_vd = i32::from(view_distance.get());
+        let player_vd = NonZeroI32::from(view_distance).get();
         let visible_range_blocks = f64::from((effective_range as i32).min(player_vd) * 16);
         let range_sq = visible_range_blocks * visible_range_blocks;
 

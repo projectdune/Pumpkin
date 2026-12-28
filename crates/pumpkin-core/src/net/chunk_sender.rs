@@ -489,8 +489,8 @@ mod tests {
         {
             let mut light = chunk.light_engine.lock().unwrap();
             light.sky_light = vec![LightContainer::new_filled(15); 24].into();
-            light.block_light = vec![LightContainer::new_filled(15); 24].into();
-        }
+            light.block_light = vec![LightContainer::new_filled(15); 24].into()
+        };
         let loaded = DashMap::new();
         let lit_sections = |loaded: &DashMap<_, _>, share| {
             ChunkSender::encode_batch(&batch, loaded, share)[0]

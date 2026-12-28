@@ -700,8 +700,8 @@ async fn island_seen_from(
                 player,
                 ChunkLoading::get_level_from_view_distance(VIEW as u8),
             );
-            loading.send_change();
-        }
+            loading.send_change()
+        };
         if order == Order::Changing {
             for i in 0..75 {
                 set_order([Order::NearFirst, Order::NearFirstInArea, Order::ByStage][i % 3]);

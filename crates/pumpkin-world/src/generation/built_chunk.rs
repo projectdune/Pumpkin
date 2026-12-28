@@ -88,7 +88,7 @@ mod tests {
         let mut second = ProtoChunk::new(0, 0, &generator);
         second.set_block_state(1, 200, 1, Block::STONE.default_state);
         BuiltChunk::of(&first).place_in(&mut second);
-        assert!(first.flat_block_map == second.flat_block_map);
+        assert_eq!(first.flat_block_map, second.flat_block_map);
         assert_eq!(first.flat_biome_map, second.flat_biome_map);
         assert_eq!(
             first.flat_surface_height_map,
