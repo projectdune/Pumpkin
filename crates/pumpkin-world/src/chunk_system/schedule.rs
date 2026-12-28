@@ -379,28 +379,21 @@ impl GenerationSchedule {
     }
 
     /// TODO: will remove at some point
-    pub(crate) fn restore_ready_tasks(
-        graph: &mut DAG,
-        queue: &mut BinaryHeap<TaskHeapNode>,
-        chunk_map: &HashMapType<ChunkPos, ChunkHolder>,
-        last_level: &ChunkLevel,
-        wanted: &Wanted,
-        waiting_for_chunks: &HashSetType<NodeKey>,
-    ) -> usize {
-        debug_assert!(queue.is_empty());
+    fn restore_ready_tasks(&mut self) -> usize {
+        debug_assert!(self.queue.is_empty());
 
         let mut to_drop = Vec::new();
         let mut ready = Vec::new();
 
-        for (key, node) in &graph.nodes {
+        for (key, node) in &self.graph.nodes {
             if node.stage == StagedChunkEnum::None
                 || node.in_flight
-                || waiting_for_chunks.contains(&key)
+                || self.waiting_for_chunks.contains(&key)
             {
                 continue;
             }
 
-            let Some(holder) = chunk_map.get(&node.pos) else {
+            let Some(holder) = self.chunk_map.get(&node.pos) else {
                 to_drop.push(key);
                 continue;
             };
@@ -420,45 +413,36 @@ impl GenerationSchedule {
         }
 
         for key in to_drop {
-            let Some(old) = graph.nodes.remove(key) else {
-                continue;
-            };
-            let mut edge = old.edge;
-            while !edge.is_null() {
-                let Some(cur) = graph.edges.remove(edge) else {
-                    break;
-                };
-                if let Some(target_node) = graph.nodes.get_mut(cur.to)
-                    && target_node.in_degree > 0
-                {
-                    target_node.in_degree -= 1;
-                    if target_node.in_degree == 0 && !target_node.in_queue && !target_node.in_flight
-                    {
-                        target_node.in_queue = true;
-                        queue.push(TaskHeapNode(
-                            Self::calc_priority(last_level, wanted, target_node),
-                            cur.to,
-                        ));
-                    }
-                }
-                edge = cur.next;
-            }
+            self.drop_node(key);
         }
 
         for key in ready {
-            if let Some(node) = graph.nodes.get_mut(key)
+            if let Some(node) = self.graph.nodes.get_mut(key)
                 && node.in_degree == 0
                 && !node.in_queue
             {
                 node.in_queue = true;
-                queue.push(TaskHeapNode(
-                    Self::calc_priority(last_level, wanted, node),
+                self.queue.push(TaskHeapNode(
+                    Self::calc_priority(&self.last_level, &self.wanted, node),
                     key,
                 ));
             }
         }
 
-        queue.len()
+        self.queue.len()
+    }
+
+    /// Whether a chunk's entry needs a new task. An entry whose task is gone shouldn't exist, but
+    /// it must not cost more than doing that task again.
+    fn has_no_node(graph: &DAG, task: NodeKey, pos: ChunkPos) -> bool {
+        if task.is_null() {
+            return true;
+        }
+        let gone = !graph.nodes.contains_key(task);
+        if gone {
+            warn!("A task of chunk {pos:?} is gone, making a new one");
+        }
+        gone
     }
 
     /// Ensure that the dependency chain for `req_stage` exists on `holder` (for chunk at
@@ -511,7 +495,7 @@ impl GenerationSchedule {
 
             for (i, flag) in newly_created[start..=end].iter_mut().enumerate() {
                 let stage_i = start + i;
-                if holder.tasks[stage_i].is_null() {
+                if Self::has_no_node(graph, holder.tasks[stage_i], chunk_pos) {
                     let new_node = graph
                         .nodes
                         .insert(Node::new(chunk_pos, StagedChunkEnum::from(stage_i as u8)));
@@ -828,7 +812,7 @@ impl GenerationSchedule {
                 for i in (effective_old.max(holder.current_stage) as u8 + 1)..=(effective_new as u8)
                 {
                     let task = &mut holder.tasks[i as usize];
-                    if task.is_null() {
+                    if Self::has_no_node(&self.graph, *task, pos) {
                         *task = self.graph.nodes.insert(Node::new(pos, i.into()));
                         if !holder.occupied.is_null() {
                             self.graph.add_edge(holder.occupied, *task);
@@ -975,7 +959,7 @@ impl GenerationSchedule {
             for i in (effective_target as usize + 1)..StagedChunkEnum::COUNT {
                 let task = holder.tasks[i];
                 if !task.is_null() {
-                    nodes_to_drop.push((*pos, i, task));
+                    nodes_to_drop.push(task);
                 }
             }
             if effective_target == StagedChunkEnum::None {
@@ -984,7 +968,7 @@ impl GenerationSchedule {
         }
         self.unload_chunks.extend(newly_unused);
 
-        for (pos, index, task) in nodes_to_drop {
+        for task in nodes_to_drop {
             if self
                 .graph
                 .nodes
@@ -995,9 +979,6 @@ impl GenerationSchedule {
             }
             self.waiting_for_chunks.remove(&task);
             self.drop_node(task);
-            if let Some(holder) = self.chunk_map.get_mut(&pos) {
-                holder.tasks[index] = NodeKey::null();
-            }
         }
 
         self.purge_dropped_queue_entries();
@@ -1193,18 +1174,29 @@ impl GenerationSchedule {
         }
     }
 
+    /// Drops a task together with its chunk's entry for it, so that no chunk names a task that is
+    /// gone. A caller that has taken the chunk out of `chunk_map` clears the entry itself.
     fn drop_node(&mut self, node: NodeKey) {
         let Some(old) = self.graph.nodes.remove(node) else {
             return;
         };
+        if let Some(holder) = self.chunk_map.get_mut(&old.pos) {
+            let task = &mut holder.tasks[old.stage as usize];
+            if *task == node {
+                *task = NodeKey::null();
+            }
+        }
         self.changed = true;
         let mut edge = old.edge;
         while !edge.is_null() {
-            let cur = self.graph.edges.remove(edge).expect("edge exists");
+            let Some(cur) = self.graph.edges.remove(edge) else {
+                debug_assert!(false, "edge exists");
+                break;
+            };
             if let Some(node) = self.graph.nodes.get_mut(cur.to) {
                 debug_assert!(node.in_degree >= 1);
-                node.in_degree -= 1;
-                if node.in_degree == 0 && !node.in_queue {
+                node.in_degree = node.in_degree.saturating_sub(1);
+                if node.in_degree == 0 && !node.in_queue && !node.in_flight {
                     self.queue.push(TaskHeapNode(
                         Self::calc_priority(&self.last_level, &self.wanted, node),
                         cur.to,
@@ -1590,10 +1582,6 @@ impl GenerationSchedule {
                             holder.current_stage = holder
                                 .current_stage
                                 .max(StagedChunkEnum::from(actual_stage.expect("checked above")));
-                            let task_slot = &mut holder.tasks[node.stage as usize];
-                            if *task_slot == task.1 {
-                                *task_slot = NodeKey::null();
-                            }
                         }
                         self.waiting_for_chunks.remove(&task.1);
                         self.drop_node(task.1);
@@ -1609,12 +1597,6 @@ impl GenerationSchedule {
                         });
 
                     if node.stage > effective_target {
-                        if let Some(holder) = self.chunk_map.get_mut(&node.pos) {
-                            let task_slot = &mut holder.tasks[node.stage as usize];
-                            if *task_slot == task.1 {
-                                *task_slot = NodeKey::null();
-                            }
-                        }
                         self.waiting_for_chunks.remove(&task.1);
                         self.drop_node(task.1);
                         continue;
@@ -1837,14 +1819,7 @@ impl GenerationSchedule {
                     // No tasks in flight, check for any unblocked waiting tasks or stranded ready tasks
                     self.check_waiting_tasks();
                     let restored = if self.queue.is_empty() {
-                        Self::restore_ready_tasks(
-                            &mut self.graph,
-                            &mut self.queue,
-                            &self.chunk_map,
-                            &self.last_level,
-                            &self.wanted,
-                            &self.waiting_for_chunks,
-                        )
+                        self.restore_ready_tasks()
                     } else {
                         0
                     };
@@ -2000,12 +1975,19 @@ impl GenerationSchedule {
 
 #[cfg(test)]
 mod tests {
-    use super::{generation_threads, spawn_generation};
+    use super::{
+        Cache, Chunk, ChunkHolder, ChunkLevel, ChunkListener, ChunkLoading, ChunkPos, DAG,
+        GenerationSchedule, HashMapType, HashSetType, LevelChannel, Node, NodeKey, RecvChunk,
+        StagedChunkEnum, Wanted, generation_threads, spawn_generation,
+    };
     use crate::generation::generator::{CustomChunkGenerator, WorldGenerator, flat::FlatGenerator};
+    use crate::generation::proto_chunk::ProtoChunk;
     use pumpkin_data::dimension::Dimension;
     use pumpkin_util::world_seed::Seed;
+    use slotmap::Key;
+    use std::collections::BinaryHeap;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, mpsc};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::thread::current;
     use std::time::Duration;
 
@@ -2083,5 +2065,237 @@ mod tests {
         let (is_custom, thread) = result.recv_timeout(PATIENCE).unwrap();
         assert!(is_custom);
         assert!(thread.unwrap().starts_with("PluginChunkGen"));
+    }
+
+    /// A schedule without its thread: the test does the turns.
+    fn schedule(send_level: Arc<LevelChannel>) -> GenerationSchedule {
+        let (send_chunk, recv_chunk) = crossbeam::channel::unbounded();
+        GenerationSchedule {
+            queue: BinaryHeap::new(),
+            graph: DAG::default(),
+            last_level: ChunkLevel::default(),
+            wanted: Wanted::default(),
+            built_area: None,
+            send_level,
+            public_chunk_map: Arc::default(),
+            loaded_chunk_changes: Arc::default(),
+            chunk_map: HashMapType::default(),
+            unload_chunks: HashSetType::default(),
+            changed: false,
+            waiting_for_chunks: HashSetType::default(),
+            io_lock: Arc::new((
+                Mutex::new(HashMapType::default()),
+                tokio::sync::Notify::new(),
+            )),
+            running_task_count: 0,
+            max_in_flight: 8,
+            queue_dirty: false,
+            recv_chunk,
+            io_read: tokio::sync::mpsc::channel(1).0,
+            io_write: tokio::sync::mpsc::channel(1).0,
+            send_chunk,
+            listener: Arc::new(ChunkListener::new()),
+            lighting_config: pumpkin_config::lighting::LightingEngineConfig::default(),
+            last_unload: std::time::Instant::now(),
+        }
+    }
+
+    /// Every task a chunk names is there and is its own.
+    fn check_tasks(schedule: &GenerationSchedule, when: &str) {
+        for (pos, holder) in &schedule.chunk_map {
+            for (stage, task) in holder.tasks.iter().enumerate() {
+                if !task.is_null() {
+                    let node = schedule.graph.nodes.get(*task);
+                    assert!(
+                        node.is_some_and(|n| n.pos == *pos && n.stage as usize == stage),
+                        "{when}: task {stage} of {pos:?} is {node:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Xorshift, so that a failure comes back with the same seed.
+    struct Random(u64);
+    impl Random {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 32) as usize % n
+        }
+    }
+
+    /// Starts the next tasks as `work` does. Their results are in `running` until the test hands
+    /// them in. What depends on a running task finds the chunks gone and waits.
+    fn start_tasks(
+        schedule: &mut GenerationSchedule,
+        count: usize,
+        running: &mut Vec<(ChunkPos, RecvChunk)>,
+        generator: &WorldGenerator,
+    ) {
+        for _ in 0..count {
+            let Some(task) = schedule.queue.pop() else {
+                return;
+            };
+            let Some(node) = schedule.graph.nodes.get_mut(task.1) else {
+                continue;
+            };
+            node.in_queue = false;
+            if node.in_degree != 0 {
+                continue;
+            }
+            let (pos, stage) = (node.pos, node.stage);
+            let holder = schedule.chunk_map.get_mut(&pos).unwrap();
+            if stage > holder.target_stage.max(holder.dependency_stage)
+                || holder.chunk.as_ref().map_or(0, Chunk::get_stage_id) >= stage as u8
+            {
+                holder.tasks[stage as usize] = NodeKey::null();
+                schedule.drop_node(task.1);
+                continue;
+            }
+            let result = if stage == StagedChunkEnum::Empty {
+                let mut chunk = ProtoChunk::new(pos.x, pos.y, generator);
+                chunk.stage = stage;
+                RecvChunk::IO(Chunk::Proto(Box::new(chunk)))
+            } else {
+                if !schedule.is_task_ready(pos, stage) {
+                    schedule.waiting_for_chunks.insert(task.1);
+                    continue;
+                }
+                let radius = stage.get_write_radius();
+                let size = 2 * radius + 1;
+                let mut cache = Cache::new(pos.x - radius, pos.y - radius, size);
+                for i in 0..size * size {
+                    let pos = ChunkPos::new(cache.x + i / size, cache.z + i % size);
+                    let holder = schedule.chunk_map.get_mut(&pos).unwrap();
+                    cache.chunks.push(holder.chunk.take().unwrap());
+                }
+                let chunk = &mut cache.chunks[(size * size / 2) as usize];
+                if stage == StagedChunkEnum::Full {
+                    chunk.upgrade_to_level_chunk(generator.dimension(), &schedule.lighting_config);
+                } else {
+                    chunk.get_proto_chunk_mut().stage = stage;
+                }
+                RecvChunk::Generation(cache)
+            };
+            schedule.graph.nodes[task.1].in_flight = true;
+            let occupy = schedule.graph.nodes.insert(Node::new(
+                ChunkPos::new(i32::MAX, i32::MAX),
+                StagedChunkEnum::None,
+            ));
+            if stage == StagedChunkEnum::Empty {
+                let holder = &schedule.chunk_map[&pos];
+                for i in 1..=holder.target_stage.max(holder.dependency_stage) as usize {
+                    schedule.graph.add_edge(occupy, holder.tasks[i]);
+                }
+            }
+            let radius = stage.get_write_radius();
+            for dx in -radius..=radius {
+                for dy in -radius..=radius {
+                    let holder = schedule.chunk_map.get_mut(&pos.add_raw(dx, dy)).unwrap();
+                    holder.occupied = occupy;
+                }
+            }
+            schedule.running_task_count += 1;
+            running.push((pos, result));
+        }
+    }
+
+    #[test]
+    fn chunks_keep_no_dropped_tasks_while_players_come_and_go() {
+        let generator = WorldGenerator::Flat(Box::new(FlatGenerator::new(
+            Seed(0),
+            Dimension::THE_NETHER,
+            Vec::new(),
+            "minecraft:plains".to_string(),
+        )));
+        for seed in 1..=8 {
+            let mut random = Random(0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(seed));
+            let channel = Arc::new(LevelChannel::new());
+            let mut loading = ChunkLoading::new(channel.clone());
+            let mut schedule = schedule(channel.clone());
+            let (mut players, mut running) = (Vec::new(), Vec::new());
+            for step in 0..1500 {
+                // At the end everybody stays, and gets all chunks.
+                let last = step >= 1000;
+                let when = |what: &str| format!("seed {seed}, step {step}, {what}");
+                if last {
+                } else if players.is_empty() || (players.len() < 4 && random.below(2) == 0) {
+                    let pos = ChunkPos::new(random.below(9) as i32 - 4, random.below(9) as i32 - 4);
+                    let level = ChunkLoading::get_level_from_view_distance(random.below(3) as u8);
+                    loading.add_ticket(pos, level);
+                    players.push((pos, level));
+                } else if random.below(4) == 0 {
+                    let (pos, level) = players.swap_remove(random.below(players.len()));
+                    loading.remove_ticket(pos, level);
+                }
+                loading.send_change();
+                if schedule.resort_work(channel.get()) {
+                    check_tasks(&schedule, &when("levels changed"));
+                    schedule.garbage_collect_dependencies();
+                    check_tasks(&schedule, &when("dependencies collected"));
+                    schedule.check_waiting_tasks();
+                    check_tasks(&schedule, &when("waiting tasks checked"));
+                }
+                if random.below(10) == 0 {
+                    schedule.garbage_collect_dependencies();
+                    schedule.process_unload_queue();
+                    schedule.check_waiting_tasks();
+                    check_tasks(&schedule, &when("chunks unloaded"));
+                }
+                start_tasks(&mut schedule, random.below(100), &mut running, &generator);
+                for _ in 0..random.below(100).min(running.len()) {
+                    let (pos, result) = running.swap_remove(random.below(running.len()));
+                    schedule.receive_chunk(pos, result);
+                }
+                check_tasks(&schedule, &when("tasks done"));
+            }
+            for (pos, holder) in &schedule.chunk_map {
+                assert!(
+                    holder.current_stage >= holder.target_stage,
+                    "seed {seed}: {pos:?} stays at {:?} and should be {:?}",
+                    holder.current_stage,
+                    holder.target_stage
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_chunk_that_names_a_missing_task_gets_a_new_one() {
+        let channel = Arc::new(LevelChannel::new());
+        let mut loading = ChunkLoading::new(channel.clone());
+        let mut schedule = schedule(channel.clone());
+        let missing = schedule
+            .graph
+            .nodes
+            .insert(Node::new(ChunkPos::new(0, 0), StagedChunkEnum::Empty));
+        schedule.graph.nodes.remove(missing);
+        for i in 0..41 * 41 {
+            let mut tasks = [NodeKey::null(); StagedChunkEnum::COUNT];
+            tasks[1..].fill(missing);
+            let holder = ChunkHolder {
+                tasks,
+                ..Default::default()
+            };
+            let pos = ChunkPos::new(i % 41 - 20, i / 41 - 20);
+            schedule.chunk_map.insert(pos, holder);
+        }
+        loading.add_ticket(
+            ChunkPos::new(0, 0),
+            ChunkLoading::get_level_from_view_distance(0),
+        );
+        loading.send_change();
+        assert!(schedule.resort_work(channel.get()));
+        let needed = |holder: &ChunkHolder| holder.target_stage.max(holder.dependency_stage);
+        assert!(schedule.chunk_map.values().any(|holder| {
+            holder.target_stage == StagedChunkEnum::None && needed(holder) > StagedChunkEnum::None
+        }));
+        for holder in schedule.chunk_map.values() {
+            for task in &holder.tasks[1..=needed(holder) as usize] {
+                assert!(schedule.graph.nodes.contains_key(*task));
+            }
+        }
     }
 }
