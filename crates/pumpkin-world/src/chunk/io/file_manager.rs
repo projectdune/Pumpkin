@@ -1,7 +1,7 @@
 use std::{
     path::PathBuf,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, LazyLock, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -11,7 +11,7 @@ use futures::future::join_all;
 use pumpkin_util::math::vector2::Vector2;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use tokio::sync::{OnceCell, mpsc};
+use tokio::sync::{OnceCell, Semaphore, SemaphorePermit, mpsc};
 use tracing::error;
 use xxhash_rust::xxh64::xxh64;
 
@@ -31,6 +31,19 @@ use super::{FileIO, LoadedData, RegionFile, region_chunk_index, region_of, run_b
 
 /// A region nobody touched for this long is closed, once its staged chunks are written.
 const REGION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Waits until a region may encode or decode its chunks on Rayon's shared pool; hold the result
+/// until that is done.
+///
+/// A Rayon worker that waits for the rest of its job takes another queued one meanwhile, on top
+/// of the stack of the first, so how deep its stack gets depends on how many are queued. This
+/// many at a time keep every worker busy.
+async fn region_turn() -> Option<SemaphorePermit<'static>> {
+    static TURNS: LazyLock<Semaphore> =
+        LazyLock::new(|| Semaphore::new(rayon::current_num_threads()));
+    // Never closed.
+    TURNS.acquire().await.ok()
+}
 
 pub(crate) trait PathFromLevelFolder {
     fn file_path(folder: &LevelFolder, file_name: &str) -> PathBuf;
@@ -150,7 +163,9 @@ impl<R: RegionFile, D: SingleChunkDataSerializer> RegionEntry<R, D> {
             return Vec::new();
         }
         let positions: Vec<_> = pending_chunks.iter().map(|(pos, _)| *pos).collect();
+        let turn = region_turn().await;
         run_blocking(move || {
+            let _turn = turn;
             pending_chunks
                 .into_par_iter()
                 .map(|(pos, chunk)| {
@@ -195,6 +210,8 @@ impl<R: RegionFile, D: SingleChunkDataSerializer> RegionEntry<R, D> {
             ChunkReadingError::IoError(err) => ChunkWritingError::IoError(err),
             err => ChunkWritingError::IoError(std::io::Error::other(err.to_string())),
         })?;
+        // Until then the chunks stay in `pending`, where a load finds them.
+        let turn = region_turn().await;
         let chunks = std::mem::take(
             &mut *self
                 .pending
@@ -218,6 +235,7 @@ impl<R: RegionFile, D: SingleChunkDataSerializer> RegionEntry<R, D> {
                     R::encode_chunk(nbt, &config).map(|chunk| Some((index, hash, chunk)))
                 })
                 .collect();
+            drop(turn);
             let Some(state) = entry.state() else {
                 return Ok(());
             };
@@ -440,7 +458,9 @@ where
                 drop(save);
 
                 let (tx, mut rx) = mpsc::channel(raw_chunks.len().max(1));
+                let turn = region_turn().await;
                 rayon::spawn(move || {
+                    let _turn = turn;
                     raw_chunks.into_par_iter().for_each(|(pos, nbt)| {
                         let loaded = match nbt {
                             Ok(None) => LoadedData::Missing(pos),
@@ -577,7 +597,11 @@ mod tests {
     use crate::chunk::{ChunkEntityData, ChunkSerializingError, io::Dirtiable};
     use bytes::Bytes;
     use pumpkin_config::chunk::AnvilChunkConfig;
-    use std::{path::Path, sync::atomic::AtomicBool};
+    use std::{
+        cell::Cell,
+        path::Path,
+        sync::atomic::{AtomicBool, AtomicUsize},
+    };
 
     fn folder(root: &Path) -> LevelFolder {
         LevelFolder {
@@ -640,6 +664,74 @@ mod tests {
         fn position(&self) -> (i32, i32) {
             self.chunk.position()
         }
+    }
+
+    /// Notes how far apart on one stack chunks were serialized.
+    struct StackProbe(ChunkEntityData);
+
+    /// The most bytes between two of them on any thread.
+    static STACK_SPREAD: AtomicUsize = AtomicUsize::new(0);
+
+    impl Dirtiable for StackProbe {
+        fn is_dirty(&self) -> bool {
+            self.0.is_dirty()
+        }
+
+        fn mark_dirty(&self, flag: bool) {
+            self.0.mark_dirty(flag);
+        }
+    }
+
+    impl PathFromLevelFolder for StackProbe {
+        fn file_path(folder: &LevelFolder, file_name: &str) -> PathBuf {
+            ChunkEntityData::file_path(folder, file_name)
+        }
+    }
+
+    impl SingleChunkDataSerializer for StackProbe {
+        fn to_bytes(&self) -> Result<Bytes, ChunkSerializingError> {
+            thread_local! {
+                static HIGHEST: Cell<usize> = const { Cell::new(0) };
+            }
+            let marker = 0u8;
+            let here = std::ptr::from_ref(std::hint::black_box(&marker)).addr();
+            HIGHEST.set(HIGHEST.get().max(here));
+            STACK_SPREAD.fetch_max(HIGHEST.get() - here, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_micros(20));
+            self.0.to_bytes()
+        }
+
+        fn from_bytes(bytes: &Bytes, pos: Vector2<i32>) -> Result<Self, ChunkReadingError> {
+            ChunkEntityData::from_bytes(bytes, pos).map(Self)
+        }
+
+        fn position(&self) -> (i32, i32) {
+            self.0.position()
+        }
+    }
+
+    /// How much stack a worker uses must not grow with the number of regions being saved.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stack_use_does_not_grow_with_the_worlds_being_saved() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut worlds = tokio::task::JoinSet::new();
+        for world in 0..400 {
+            let folder = folder(&dir.path().join(world.to_string()));
+            worlds.spawn(async move {
+                let manager =
+                    ChunkFileManager::<AnvilRegion, StackProbe>::new(AnvilChunkConfig::default());
+                let chunks = (0..32)
+                    .map(|x| (Vector2::new(x, 0), Arc::new(StackProbe(entity_chunk(x)))))
+                    .collect();
+                manager.save_chunks(&folder, chunks).await
+            });
+        }
+        while let Some(saved) = worlds.join_next().await {
+            saved.unwrap().unwrap();
+        }
+        // A worker has 2 MiB.
+        let spread = STACK_SPREAD.load(Ordering::Relaxed);
+        assert!(spread < 512 * 1024, "{spread} bytes of one stack in use");
     }
 
     #[tokio::test]
