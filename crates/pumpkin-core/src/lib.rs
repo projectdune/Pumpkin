@@ -788,6 +788,17 @@ impl PumpkinServer {
     }
 }
 
+/// The next line typed on the console, or `None` once the input ends or the server stops.
+async fn next_console_line(
+    lines: &mut tokio::sync::mpsc::Receiver<String>,
+    stop: &CancellationToken,
+) -> Option<String> {
+    select! {
+        line = lines.recv() => line,
+        () = stop.cancelled() => None,
+    }
+}
+
 fn setup_stdin_console(server: &Arc<Server>) {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     std::thread::spawn(move || {
@@ -812,7 +823,7 @@ fn setup_stdin_console(server: &Arc<Server>) {
     let server_clone = server.clone();
     server.spawn_task(async move {
         while !SHOULD_STOP.load(Ordering::Relaxed)
-            && let Some(command) = rx.recv().await
+            && let Some(command) = next_console_line(&mut rx, &STOP_INTERRUPT).await
         {
             let mut event = ServerCommandEvent::new(command.clone());
             server_clone
@@ -876,15 +887,7 @@ fn setup_console(mut rl: Editor<PumpkinCommandCompleter, FileHistory>, server: A
 
     server.clone().spawn_task(async move {
         while !SHOULD_STOP.load(Ordering::Relaxed) {
-            let t1 = rx.recv();
-            let t2 = STOP_INTERRUPT.cancelled();
-
-            let result = select! {
-                line = t1 => line,
-                () = t2 => None,
-            };
-
-            if let Some(line) = result {
+            if let Some(line) = next_console_line(&mut rx, &STOP_INTERRUPT).await {
                 let mut event = ServerCommandEvent::new(line.clone());
                 server.plugin_manager.fire(&server, &mut event).await;
                 if !event.cancelled {
@@ -961,5 +964,43 @@ fn adjust_file_descriptor_limit() {
             Consider increasing the limit with `ulimit -n 65535` or setting `LimitNOFILE=65535` in systemd.",
             current_rlim.rlim_cur
         );
+    }
+}
+
+#[cfg(test)]
+mod console_tests {
+    use super::next_console_line;
+    use std::time::Duration;
+    use tokio::sync::mpsc::channel;
+    use tokio::time::timeout;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn stopping_does_not_wait_for_a_line() {
+        // The sender stays, like a console that is open and nobody types in.
+        let (_open, mut lines) = channel::<String>(1);
+        let stop = CancellationToken::new();
+        let stopping = stop.clone();
+        let waiting = tokio::spawn(async move { next_console_line(&mut lines, &stopping).await });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+
+        stop.cancel();
+        let line = timeout(Duration::from_secs(5), waiting).await;
+        assert_eq!(line.expect("still waiting for a line").unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn lines_arrive_until_the_input_ends() {
+        let (typed, mut lines) = channel(1);
+        let stop = CancellationToken::new();
+        typed.send("list".to_string()).await.unwrap();
+        assert_eq!(
+            next_console_line(&mut lines, &stop).await.as_deref(),
+            Some("list")
+        );
+
+        drop(typed);
+        assert_eq!(next_console_line(&mut lines, &stop).await, None);
     }
 }
