@@ -268,6 +268,14 @@ impl pumpkin::plugin::server::HostServer for PluginHostState {
         Ok(server.login_gate.resume(token, kick_message))
     }
 
+    fn is_login_connected(&mut self, _rep: Resource<Server>, token: u32) -> wasmtime::Result<bool> {
+        let server = self
+            .server
+            .as_ref()
+            .ok_or_else(|| wasmtime::Error::msg("Server not available"))?;
+        Ok(server.login_gate.is_connected(token))
+    }
+
     fn get_max_players(&mut self, _rep: Resource<Server>) -> wasmtime::Result<u32> {
         let server = self.require_server()?;
 

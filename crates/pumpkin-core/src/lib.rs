@@ -234,6 +234,9 @@ pub async fn serve_java_connection(server: Arc<Server>, mut pending: PendingConn
         result = pending.handle_login_sequence(&server) => result,
         () = server.stop_token.cancelled() => PacketHandlerResult::Stop,
     };
+    // Dropped at the end of this function: until then the plugins that held the login see it as
+    // connected.
+    let _held_login = std::mem::take(&mut pending.held_login);
 
     match login_result {
         PacketHandlerResult::Stop => {
