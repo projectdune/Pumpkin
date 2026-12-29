@@ -3522,7 +3522,7 @@ impl World {
                         PlayerAction::UpdateGameMode(VarInt(gamemode as i32)),
                         PlayerAction::UpdateListed(true),
                         PlayerAction::UpdateLatency(VarInt(0)),
-                        PlayerAction::UpdateListOrder(VarInt(0)),
+                        PlayerAction::UpdateListOrder(VarInt(player.tab_list_order.load(Ordering::Relaxed))),
                         PlayerAction::UpdateHat(true),
                     ],
                 }],
@@ -3783,7 +3783,7 @@ impl World {
             PlayerAction::UpdateGameMode(VarInt(gamemode as i32)),
             PlayerAction::UpdateListed(true),
             PlayerAction::UpdateLatency(VarInt(0)),
-            PlayerAction::UpdateListOrder(VarInt(0)),
+            PlayerAction::UpdateListOrder(VarInt(player.tab_list_order.load(Ordering::Relaxed))),
             PlayerAction::UpdateHat(true),
         ];
         let java_player = [pumpkin_protocol::java::client::play::Player {

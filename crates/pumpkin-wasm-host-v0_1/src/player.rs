@@ -1448,6 +1448,17 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
         Ok(())
     }
 
+    fn update_tab_entry_order(
+        &mut self,
+        player: Resource<Player>,
+        id: pumpkin::plugin::uuid::Uuid,
+        order: i32,
+    ) -> wasmtime::Result<()> {
+        self.get(&player)?
+            .update_tab_entry_order(uuid::Uuid::from_u64_pair(id.high, id.low), order);
+        Ok(())
+    }
+
     fn remove_tab_entry(&mut self, player: Resource<Player>, id: pumpkin::plugin::uuid::Uuid) -> wasmtime::Result<()> {
         self.get(&player)?.remove_tab_entry(uuid::Uuid::from_u64_pair(id.high, id.low));
         Ok(())

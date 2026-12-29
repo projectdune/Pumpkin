@@ -888,6 +888,9 @@ interface player {
         add-tab-entry: func (id: uuid, name: string, display-name: option<text-component>, textures: option<tuple<string, option<string>>>);
         /// Changes the tab list name of an entry added with `add-tab-entry`.
         update-tab-entry-name: func (id: uuid, display-name: option<text-component>);
+        /// Sets the sorting order of an entry added with `add-tab-entry`, as `set-tab-list-order` does
+        /// for a player: higher ones come first, and an entry starts at 0.
+        update-tab-entry-order: func (id: uuid, order: s32);
         /// Removes an entry added with `add-tab-entry`.
         remove-tab-entry: func (id: uuid);
         /// Removes several entries added with `add-tab-entry` or `add-tab-fillers`, in one packet.
