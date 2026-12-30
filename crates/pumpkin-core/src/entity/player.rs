@@ -1096,6 +1096,17 @@ impl Player {
         ));
     }
 
+    /// Changes the tab list order of an entry added with `add_tab_entry`. Higher ones come first.
+    pub fn update_tab_entry_order(&self, id: uuid::Uuid, order: i32) {
+        self.try_send_client_packet(&CPlayerInfoUpdate::new(
+            PlayerInfoFlags::UPDATE_LIST_PRIORITY.bits(),
+            &[pumpkin_protocol::java::client::play::Player {
+                uuid: id,
+                actions: &[PlayerAction::UpdateListOrder(VarInt(order))],
+            }],
+        ));
+    }
+
     /// Takes an entry added with `add_tab_entry` out of this player's tab list.
     pub fn remove_tab_entry(&self, id: uuid::Uuid) {
         self.remove_tab_entries(&[id]);
