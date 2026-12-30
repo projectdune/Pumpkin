@@ -21,6 +21,7 @@ use crate::{
 use arc_swap::ArcSwap;
 use connection_cache::{CachedBranding, CachedStatus};
 use key_store::KeyStore;
+use pumpkin_config::lighting::LightingEngineConfig;
 use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
 use pumpkin_data::dimension::Dimension;
 use pumpkin_util::permission::PermissionManager;
@@ -473,10 +474,7 @@ impl Server {
 
         info!("All worlds loaded successfully.");
 
-        let enabled_packs = server.level_info.load().data_packs.enabled.clone();
-        server
-            .datapack_manager
-            .load_all(&world_path, &enabled_packs, &server.recipe_manager);
+        server.load_datapacks();
 
         let source = crate::command::CommandSender::Console.into_source(&server);
         let _ = server
@@ -667,11 +665,20 @@ impl Server {
             .write_world_info(&level_data, &self.basic_config.get_world_path())
     }
 
-    pub fn reload_datapacks(&self, server: &Arc<Self>) {
+    fn load_datapacks(&self) {
         let enabled_packs = self.level_info.load().data_packs.enabled.clone();
         let world_path = self.basic_config.get_world_path();
         self.datapack_manager
             .load_all(&world_path, &enabled_packs, &self.recipe_manager);
+        if self.advanced_config.world.lighting == LightingEngineConfig::Full {
+            self.datapack_manager
+                .dynamic_registry_manager
+                .light_dimensions();
+        }
+    }
+
+    pub fn reload_datapacks(&self, server: &Arc<Self>) {
+        self.load_datapacks();
 
         let source = crate::command::CommandSender::Console.into_source(server);
         let _ = self
