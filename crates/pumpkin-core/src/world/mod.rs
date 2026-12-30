@@ -7371,8 +7371,8 @@ impl World {
     }
 
     /// Makes `generator` the one of this world. Where that changes the biome of chunks there already,
-    /// players see it at once. Bedrock has no packet for it: those players see it the next time they
-    /// get the chunk.
+    /// players see it at once. Bedrock has no packet for it, and Geyser passes over Java's: those
+    /// players get the chunks again.
     pub fn set_world_gen(
         &self,
         generator: Arc<pumpkin_world::generation::generator::WorldGenerator>,
@@ -7390,13 +7390,22 @@ impl World {
         }
         let data = section.repeat(self.dimension.height as usize / 16);
         for player in self.players.load().iter() {
-            let ClientPlatform::Java(client) = player.client.as_ref() else {
-                continue;
-            };
             let view = player.watched_section.load();
-            let chunks: Vec<_> = changed
+            let in_view = changed
                 .iter()
-                .filter(|pos| view.is_within_distance(pos.x, pos.y))
+                .filter(|pos| view.is_within_distance(pos.x, pos.y));
+            let client = match player.client.as_ref() {
+                ClientPlatform::Java(client) if !client.is_geyser() => client,
+                _ => {
+                    let mut sender = player
+                        .chunk_sender
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    in_view.for_each(|pos| sender.enqueue_chunk(*pos));
+                    continue;
+                }
+            };
+            let chunks: Vec<_> = in_view
                 .map(|pos| ChunkBiomeEntry {
                     chunk_x: pos.x,
                     chunk_z: pos.y,
