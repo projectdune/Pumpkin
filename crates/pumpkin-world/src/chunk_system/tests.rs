@@ -856,3 +856,87 @@ fn only_chunks_with_nothing_in_or_next_to_them_are_made_at_once() {
     chunks.remove(&neighbor);
     assert_eq!(empty(&chunks, Some(ISLAND), full), Some(false));
 }
+
+/// Nothing but one biome.
+struct OneBiome(Dimension, u8);
+
+impl CustomChunkGenerator for OneBiome {
+    fn dimension(&self) -> &Dimension {
+        &self.0
+    }
+
+    fn seed(&self) -> u64 {
+        0
+    }
+
+    fn any_order(&self) -> bool {
+        true
+    }
+
+    fn whole_biome(&self) -> Option<u8> {
+        Some(self.1)
+    }
+
+    fn step_to_biomes(&self, chunk: &mut ProtoChunk) {
+        chunk.flat_biome_map.fill(self.1);
+        // Slow enough that chunks are under way when the generator is replaced.
+        std::thread::sleep(Duration::from_millis(2));
+        chunk.stage = StagedChunkEnum::Biomes;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_biome_for_the_world_reaches_every_chunk() {
+    let folder = tempfile::TempDir::new().unwrap();
+    let dimension = Dimension::OVERWORLD;
+    let level = Level::from_root_folder(
+        &LevelConfig::default(),
+        folder.path().to_path_buf(),
+        0,
+        dimension.clone(),
+    );
+    level
+        .world_portal
+        .store(Arc::new(Some(Arc::new(TestBlockRegistry))));
+    let set_biome = |biome| {
+        level.set_world_gen(Arc::new(WorldGenerator::Custom(Arc::new(OneBiome(
+            dimension.clone(),
+            biome,
+        )))))
+    };
+    assert!(set_biome(3).is_empty());
+    {
+        let mut loading = level.chunk_loading.lock().unwrap();
+        loading.add_ticket(
+            ChunkPos::new(0, 0),
+            ChunkLoading::get_level_from_view_distance(8),
+        );
+        loading.send_change();
+    }
+    let started = Instant::now();
+    while level.loaded_chunks.len() < 20 {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    // Some chunks are there, others under way.
+    let changed = set_biome(50);
+    assert!(changed.len() >= 20);
+    assert!(set_biome(50).is_empty(), "nothing changes the second time");
+    let wanted: Vec<_> = (-6..=6)
+        .flat_map(|x| (-6..=6).map(move |z| ChunkPos::new(x, z)))
+        .collect();
+    while !wanted
+        .iter()
+        .all(|pos| level.loaded_chunks.contains_key(pos))
+    {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for pos in &wanted {
+        let chunk = level.loaded_chunks.get(pos).unwrap();
+        assert!(chunk.section.dump_biomes().iter().all(|b| *b == 50));
+    }
+    level.shutdown().await;
+}

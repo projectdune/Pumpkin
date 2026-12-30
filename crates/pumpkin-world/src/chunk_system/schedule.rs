@@ -16,7 +16,10 @@ use slotmap::Key;
 use std::cmp::{Ordering, max};
 use std::collections::BinaryHeap;
 use std::mem::swap;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{
+    AtomicU16,
+    Ordering::{Relaxed, SeqCst},
+};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -152,6 +155,8 @@ pub struct GenerationSchedule {
     send_level: Arc<LevelChannel>,
 
     public_chunk_map: Arc<LoadedChunks>,
+    /// See `Level::set_world_gen`.
+    whole_biome: Arc<AtomicU16>,
     loaded_chunk_changes: Arc<crossbeam::queue::SegQueue<LoadedChunkChange>>,
     chunk_map: HashMapType<ChunkPos, ChunkHolder>,
     unload_chunks: HashSetType<ChunkPos>,
@@ -177,8 +182,14 @@ pub struct GenerationSchedule {
 }
 
 impl GenerationSchedule {
-    fn publish_chunk(&self, pos: ChunkPos, chunk: SyncChunk) -> Option<SyncChunk> {
-        let previous = self.public_chunk_map.insert(pos, chunk);
+    fn publish_chunk(&self, pos: ChunkPos, chunk: &SyncChunk) -> Option<SyncChunk> {
+        let previous = self.public_chunk_map.insert(pos, chunk.clone());
+        // It may have been begun, or saved, when the world had another biome.
+        if let Ok(biome) = u8::try_from(self.whole_biome.load(SeqCst))
+            && chunk.section.fill_biome(biome)
+        {
+            chunk.mark_dirty(true);
+        }
         if previous.is_none() {
             self.loaded_chunk_changes
                 .push(LoadedChunkChange::Loaded(pos));
@@ -245,6 +256,7 @@ impl GenerationSchedule {
                     built_area: None,
                     send_level: level_channel,
                     public_chunk_map: level_sched.loaded_chunks.clone(),
+                    whole_biome: level_sched.whole_biome.clone(),
                     loaded_chunk_changes: level_sched.loaded_chunk_changes.clone(),
                     unload_chunks: HashSetType::default(),
                     changed: false,
@@ -802,7 +814,7 @@ impl GenerationSchedule {
                         match holder.chunk.as_ref().expect("chunk exists") {
                             Chunk::Level(chunk) => {
                                 self.apply_lighting_override(chunk);
-                                self.publish_chunk(pos, chunk.clone());
+                                self.publish_chunk(pos, chunk);
                                 self.listener.process_new_chunk(pos, chunk);
                             }
                             Chunk::Proto(_) => panic!(),
@@ -1242,7 +1254,7 @@ impl GenerationSchedule {
                 match &chunk {
                     Chunk::Level(data) => {
                         self.apply_lighting_override(data);
-                        let result = self.publish_chunk(pos, data.clone());
+                        let result = self.publish_chunk(pos, data);
                         if result.is_some() {
                             warn!(
                                 "receive_chunk(IO): replacing existing public chunk at {:?}",
@@ -1306,7 +1318,7 @@ impl GenerationSchedule {
                                 self.apply_lighting_override(&chunk);
                                 let public_chunk = chunk.clone();
                                 if was_public {
-                                    self.publish_chunk(new_pos, public_chunk);
+                                    self.publish_chunk(new_pos, &public_chunk);
                                     info!(
                                         "Notifying players: regenerated chunk at {:?} (was already public)",
                                         new_pos
@@ -1315,7 +1327,7 @@ impl GenerationSchedule {
                                     holder.chunk = Some(Chunk::Level(chunk));
                                 } else {
                                     holder.chunk = Some(Chunk::Level(chunk));
-                                    let result = self.publish_chunk(new_pos, public_chunk);
+                                    let result = self.publish_chunk(new_pos, &public_chunk);
                                     holder.public = true;
                                     if result.is_some() {
                                         warn!(
@@ -2074,6 +2086,9 @@ mod tests {
             built_area: None,
             send_level,
             public_chunk_map: Arc::default(),
+            whole_biome: Arc::new(std::sync::atomic::AtomicU16::new(
+                crate::level::NO_WHOLE_BIOME,
+            )),
             loaded_chunk_changes: Arc::default(),
             chunk_map: HashMapType::default(),
             unload_chunks: HashSetType::default(),

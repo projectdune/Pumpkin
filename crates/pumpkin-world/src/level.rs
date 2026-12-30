@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use std::{
     path::PathBuf,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
     thread,
 };
 use tokio::time::timeout;
@@ -46,6 +46,9 @@ use tokio::{
 use tokio_util::task::TaskTracker;
 
 pub type SyncChunk = Arc<ChunkData>;
+
+/// In `Level::whole_biome`: more than one biome, as biome ids are a `u8`.
+pub(crate) const NO_WHOLE_BIOME: u16 = u16::MAX;
 pub type SyncEntityChunk = Arc<ChunkEntityData>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +82,8 @@ pub struct Level {
     // Chunks that are paired with chunk watchers. When a chunk is no longer watched, it is removed
     // from the loaded chunks map and sent to the underlying ChunkIO
     pub loaded_chunks: Arc<LoadedChunks>,
+    /// `WorldGenerator::whole_biome` of the generator, or [`NO_WHOLE_BIOME`].
+    pub(crate) whole_biome: Arc<AtomicU16>,
     pub(crate) loaded_chunk_changes: Arc<SegQueue<LoadedChunkChange>>,
     loaded_entity_chunks: Arc<DashMap<Vector2<i32>, SyncEntityChunk>>,
     pub chunks_with_scheduled_ticks: Arc<dashmap::DashSet<Vector2<i32>>>,
@@ -303,6 +308,7 @@ impl Level {
             entity_saver,
             schedule_tick_counts: AtomicU64::new(0),
             loaded_chunks: Arc::default(),
+            whole_biome: Arc::new(AtomicU16::new(NO_WHOLE_BIOME)),
             loaded_chunk_changes: Arc::new(SegQueue::new()),
             loaded_entity_chunks: Arc::new(DashMap::new()),
             chunks_with_scheduled_ticks: Arc::new(dashmap::DashSet::new()),
@@ -338,8 +344,26 @@ impl Level {
         level_ref
     }
 
-    pub fn set_world_gen(&self, generator: Arc<WorldGenerator>) {
+    /// Chunks made from now on come from `generator`. If it has one biome for the whole world, the
+    /// chunks there already get it too: these are returned, for their players have to be told.
+    pub fn set_world_gen(&self, generator: Arc<WorldGenerator>) -> Vec<Vector2<i32>> {
+        let biome = generator.whole_biome();
         self.world_gen.store(generator);
+        // First this, then the loaded chunks: a chunk that is published meanwhile looks at it
+        // afterwards (`GenerationSchedule::publish_chunk`), so none keeps the old biome.
+        self.whole_biome
+            .store(biome.map_or(NO_WHOLE_BIOME, u16::from), Ordering::SeqCst);
+        let Some(biome) = biome else {
+            return Vec::new();
+        };
+        let mut changed = Vec::new();
+        for chunk in self.loaded_chunks.iter() {
+            if chunk.section.fill_biome(biome) {
+                chunk.mark_dirty(true);
+                changed.push(*chunk.key());
+            }
+        }
+        changed
     }
 
     #[must_use]

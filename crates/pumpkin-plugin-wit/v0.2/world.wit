@@ -1048,7 +1048,8 @@ interface %world {
         min-z: s32,
         max-x: s32,
         max-z: s32,
-        /// The biome of the whole world. The biomes phase isn't handed to the plugin.
+        /// The biome of the whole world, also of chunks there already. The biomes phase isn't handed
+        /// to the plugin.
         biome: biome,
     }
 

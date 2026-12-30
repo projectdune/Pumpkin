@@ -2265,7 +2265,7 @@ fn set_generator(
         server,
     });
 
-    world_ref.level.set_world_gen(Arc::new(
+    world_ref.set_world_gen(Arc::new(
         pumpkin_world::generation::generator::WorldGenerator::Custom(wasm_gen),
     ));
     Ok(())
@@ -2379,6 +2379,10 @@ impl pumpkin_world::generation::generator::CustomChunkGenerator for WasmChunkGen
             min: chunk(area.min_x, area.min_z),
             max: chunk(area.max_x, area.max_z),
         })
+    }
+
+    fn whole_biome(&self) -> Option<u8> {
+        self.area.as_ref().map(|area| area.biome as u8)
     }
 
     fn step_to_biomes(&self, chunk: &mut pumpkin_world::ProtoChunk) {

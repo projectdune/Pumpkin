@@ -127,9 +127,10 @@ use pumpkin_protocol::{
     java::{
         self,
         client::play::{
-            CBlockEntityData, CDamageEvent, CEntityStatus, CGameEvent, CLogin, CMultiBlockUpdate,
-            CPlayerInfoUpdate, CRemoveEntities, CRemovePlayerInfo, CSetSelectedSlot, CSoundEffect,
-            CSpawnEntity, GameEvent, InitChat, PlayerAction, PlayerInfoFlags,
+            CBlockEntityData, CChunksBiomes, CDamageEvent, CEntityStatus, CGameEvent, CLogin,
+            CMultiBlockUpdate, CPlayerInfoUpdate, CRemoveEntities, CRemovePlayerInfo,
+            CSetSelectedSlot, CSoundEffect, CSpawnEntity, ChunkBiomeEntry, GameEvent, InitChat,
+            PlayerAction, PlayerInfoFlags,
         },
         server::play::SChatMessage,
     },
@@ -140,6 +141,7 @@ use pumpkin_protocol::{
         CBlockEvent, CParticle, CRemoveMobEffect, CSetEquipment, CUpdateMobEffect,
     },
 };
+use pumpkin_protocol::ser::NetworkWriteExt;
 use pumpkin_util::resource_location::ResourceLocation;
 use pumpkin_util::text::{TextComponent, color::NamedColor};
 use pumpkin_util::version::JavaMinecraftVersion;
@@ -7366,6 +7368,58 @@ impl World {
         }
 
         None
+    }
+
+    /// Makes `generator` the one of this world. Where that changes the biome of chunks there already,
+    /// players see it at once. Bedrock has no packet for it, and Geyser passes over Java's: those
+    /// players get the chunks again.
+    pub fn set_world_gen(
+        &self,
+        generator: Arc<pumpkin_world::generation::generator::WorldGenerator>,
+    ) {
+        let biome = generator.whole_biome();
+        let changed = self.level.set_world_gen(generator);
+        let Some(biome) = biome else { return };
+        if changed.is_empty() {
+            return;
+        }
+        let mut section = vec![0u8]; // bits per entry: a single biome
+        if let Err(err) = section.write_var_int(&VarInt(i32::from(biome))) {
+            error!("Failed to write a biome: {err:?}");
+            return;
+        }
+        let data = section.repeat(self.dimension.height as usize / 16);
+        for player in self.players.load().iter() {
+            let view = player.watched_section.load();
+            let in_view = changed
+                .iter()
+                .filter(|pos| view.is_within_distance(pos.x, pos.y));
+            let client = match player.client.as_ref() {
+                ClientPlatform::Java(client) if !client.is_geyser() => client,
+                _ => {
+                    let mut sender = player
+                        .chunk_sender
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    in_view.for_each(|pos| sender.enqueue_chunk(*pos));
+                    continue;
+                }
+            };
+            let chunks: Vec<_> = in_view
+                .map(|pos| ChunkBiomeEntry {
+                    chunk_x: pos.x,
+                    chunk_z: pos.y,
+                    data: &data,
+                })
+                .collect();
+            if !chunks.is_empty() {
+                client.try_send_packet(&CChunksBiomes::new(&chunks));
+            }
+        }
+        for pos in &changed {
+            self.level
+                .read_chunk_sync(pos, |chunk| chunk.changes_sent());
+        }
     }
 
     /// Broadcasts a packet to all players who currently have the target chunk loaded.
