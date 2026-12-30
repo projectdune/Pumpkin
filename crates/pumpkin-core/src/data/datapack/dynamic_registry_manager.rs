@@ -3,6 +3,8 @@ use std::sync::RwLock;
 
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_data::registry::{Registry, RegistryEntryData};
+use pumpkin_nbt::Nbt;
+use pumpkin_nbt::deserializer::{NbtReadHelperJava, NbtStreamReader};
 use pumpkin_util::version::JavaMinecraftVersion;
 
 /// Represents a single dynamic registry holding all its entries in canonical network order.
@@ -92,6 +94,29 @@ impl DynamicRegistry {
     }
 }
 
+/// A dimension type with white ambient light, or `None` if `data` isn't one.
+fn lit_dimension(data: &[u8]) -> Option<Box<[u8]>> {
+    let mut cursor = std::io::Cursor::new(data);
+    let mut reader = NbtReadHelperJava::new(NbtStreamReader(&mut cursor));
+    let mut dimension = Nbt::read_unnamed(&mut reader).ok()?.root_tag;
+    let mut attributes = dimension
+        .get_compound("attributes")
+        .cloned()
+        .unwrap_or_default();
+    attributes.put_string(
+        "minecraft:visual/ambient_light_color",
+        "#ffffff".to_string(),
+    );
+    dimension.put_compound("attributes", attributes);
+    dimension.put_double("ambient_light", 1.0); // what older clients go by
+    Some(
+        Nbt::from(dimension)
+            .write_unnamed()
+            .to_vec()
+            .into_boxed_slice(),
+    )
+}
+
 /// Manages all dynamic registries (vanilla base registries and datapack additions/overrides).
 /// Provides fast bidirectional lookup between resource IDs and raw network IDs.
 #[derive(Debug)]
@@ -178,6 +203,26 @@ impl DynamicRegistryManager {
                 let dyn_reg = DynamicRegistry::new(reg_id.clone(), entries);
                 reg_guard.insert(reg_id.clone(), dyn_reg);
                 order_guard.push(reg_id);
+            }
+        }
+    }
+
+    /// Tells clients that every dimension is as bright without light as with it.
+    ///
+    /// A client only takes the light of a chunk from the server once, and works it out itself around
+    /// every block that changes. So sending all blocks as fully lit isn't enough: under a roof it
+    /// gets dark again.
+    pub fn light_dimensions(&self) {
+        let mut registries = self
+            .registries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(dimensions) = registries.get_mut("minecraft:dimension_type") else {
+            return;
+        };
+        for entry in &mut dimensions.entries {
+            if let Some(lit) = entry.data.as_deref().and_then(lit_dimension) {
+                entry.data = Some(lit);
             }
         }
     }
@@ -303,6 +348,32 @@ mod tests {
         assert_eq!(ashen_id, Some(0));
         let pale_id = manager.get_raw_id("minecraft:wolf_variant", "pale");
         assert_eq!(pale_id, Some(3));
+    }
+
+    #[test]
+    fn lit_dimensions_change_in_their_light_only() {
+        let manager = DynamicRegistryManager::new(CURRENT_MC_VERSION);
+        let read = |name: &str| {
+            let data = manager
+                .get_entry_data("minecraft:dimension_type", name)
+                .unwrap();
+            let mut cursor = std::io::Cursor::new(&data[..]);
+            let mut reader = NbtReadHelperJava::new(NbtStreamReader(&mut cursor));
+            Nbt::read_unnamed(&mut reader).unwrap().root_tag
+        };
+        for name in ["overworld", "overworld_caves", "the_nether", "the_end"] {
+            manager.apply_custom_registries(&HashMap::<_, HashMap<_, _>>::new());
+            let mut expected = read(name);
+            let mut attributes = expected.get_compound("attributes").unwrap().clone();
+            let color = "minecraft:visual/ambient_light_color";
+            assert_ne!(attributes.get_string(color), Some("#ffffff"));
+            attributes.put_string(color, "#ffffff".to_string());
+            expected.put_compound("attributes", attributes);
+            expected.put_double("ambient_light", 1.0);
+
+            manager.light_dimensions();
+            assert_eq!(read(name), expected, "{name}");
+        }
     }
 
     #[test]
