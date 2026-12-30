@@ -609,6 +609,25 @@ impl ChunkSections {
         }
     }
 
+    /// Makes `biome_id` the biome of all sections. Whether that changed anything.
+    pub fn fill_biome(&self, biome_id: u8) -> bool {
+        let is_it = |section: &BiomePalette| matches!(section, BiomePalette::Homogeneous(id) if *id == biome_id);
+        if self
+            .biome_sections
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .all(is_it)
+        {
+            return false;
+        }
+        self.biome_sections
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fill(BiomePalette::Homogeneous(biome_id));
+        true
+    }
+
     #[must_use]
     pub fn get_noise_biome(
         &self,

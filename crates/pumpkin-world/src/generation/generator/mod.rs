@@ -84,6 +84,11 @@ pub trait CustomChunkGenerator: Send + Sync {
         None
     }
 
+    /// The biome of the whole world, if it is only one. Chunks there already get it as well.
+    fn whole_biome(&self) -> Option<u8> {
+        None
+    }
+
     fn set_structure_starts(&self, _chunk: &mut ProtoChunk) {}
     fn set_structure_references(&self, _chunk: &mut ProtoChunk) {}
 }
@@ -148,6 +153,15 @@ impl WorldGenerator {
         match self {
             Self::Custom(custom_gen) if custom_gen.any_order() => custom_gen.built_area(),
             _ => None,
+        }
+    }
+
+    /// See `CustomChunkGenerator::whole_biome`.
+    #[must_use]
+    pub fn whole_biome(&self) -> Option<u8> {
+        match self {
+            Self::Noise(_) | Self::Flat(_) => None,
+            Self::Custom(custom_gen) => custom_gen.whole_biome(),
         }
     }
 
