@@ -14,6 +14,10 @@ pub type ComponentPatchEntry = (DataComponent, Option<Box<dyn DataComponentImpl>
 /// expensive, so copies share them until one of the copies changes them. Reading and
 /// writing work as on the `Vec` this dereferences to.
 #[derive(Clone, Default)]
+#[expect(
+    clippy::rc_buffer,
+    reason = "a stack that is the only owner adds and removes entries in place"
+)]
 pub struct ComponentPatch(Option<Arc<Vec<ComponentPatchEntry>>>);
 
 impl ComponentPatch {
