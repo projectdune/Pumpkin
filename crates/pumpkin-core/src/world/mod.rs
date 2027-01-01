@@ -5206,27 +5206,21 @@ impl World {
         Self::with_player_list_entry(&target, |java, bedrock| {
             viewer.client.try_enqueue_packet_editioned(java, bedrock);
         });
-        if let Some(name) = target.get_tab_list_name() {
-            viewer.try_send_client_packet(&CPlayerInfoUpdate::new(
-                PlayerInfoFlags::UPDATE_DISPLAY_NAME.bits(),
-                &[pumpkin_protocol::java::client::play::Player {
-                    uuid: id,
-                    actions: &[PlayerAction::UpdateDisplayName(Some(&name))],
-                }],
-            ));
-        }
         if let Some(tracked) = self.entity_tracker.get_tracked_entity(target.entity_id()) {
             tracked.update_player(&viewer, self);
         }
     }
 
-    /// Tab-list add entry for `player` from its stored state, as Java and Bedrock packets.
+    /// Tab-list add entry for `player` from its stored state, with their tab list name, as Java and
+    /// Bedrock packets.
     fn with_player_list_entry<R>(
         player: &Player,
         f: impl FnOnce(&CPlayerInfoUpdate<'_>, &CPlayerList) -> R,
     ) -> R {
         let profile = &player.gameprofile;
         let properties = profile.properties.load();
+        let tab_list_name = player.get_tab_list_name();
+        // Actions go in the order of their flag bits.
         let actions = [
             PlayerAction::AddPlayer {
                 name: &profile.name,
@@ -5235,6 +5229,7 @@ impl World {
             PlayerAction::UpdateGameMode(VarInt(player.gamemode.load() as i32)),
             PlayerAction::UpdateListed(player.tab_list_listed.load(Ordering::Relaxed)),
             PlayerAction::UpdateLatency(VarInt(player.tab_list_latency.load(Ordering::Relaxed))),
+            PlayerAction::UpdateDisplayName(tab_list_name.as_ref()),
             PlayerAction::UpdateListOrder(VarInt(player.tab_list_order.load(Ordering::Relaxed))),
             PlayerAction::UpdateHat(true),
         ];
@@ -5243,7 +5238,10 @@ impl World {
             actions: &actions,
         }];
         f(
-            &CPlayerInfoUpdate::new(Self::TAB_LIST_ADD_FLAGS, &entry),
+            &CPlayerInfoUpdate::new(
+                Self::TAB_LIST_ADD_FLAGS | PlayerInfoFlags::UPDATE_DISPLAY_NAME.bits(),
+                &entry,
+            ),
             &player.bedrock_player_list(),
         )
     }
