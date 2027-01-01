@@ -3090,7 +3090,14 @@ impl Player {
 
         let view_distance = self.watched_section.load().view_distance;
         let prepared_batch = self.chunk_sender.try_lock().ok().and_then(|mut sender| {
-            sender.prepare_batch(&world.level, player_chunk, view_distance, epoch, version)
+            sender.prepare_batch(
+                &world.level,
+                &server.chunk_budget,
+                player_chunk,
+                view_distance,
+                epoch,
+                version,
+            )
         });
 
         let total_sent_chunks = prepared_batch.map_or_else(

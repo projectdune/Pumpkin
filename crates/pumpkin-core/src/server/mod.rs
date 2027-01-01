@@ -6,6 +6,7 @@ use crate::data::player_server::ServerPlayerData;
 use crate::entity::NBTStorage;
 use crate::item::registry::ItemRegistry;
 use crate::net::authentication::fetch_mojang_public_keys;
+use crate::net::chunk_budget::ChunkBudget;
 use crate::net::{ClientPlatform, DisconnectReason, EncryptionError, GameProfile, PlayerConfig};
 use crate::plugin::PluginManager;
 use crate::plugin::loader::PluginLoader;
@@ -77,6 +78,8 @@ pub struct Server {
     pub basic_config: BasicConfiguration,
     /// Holds logins that plugins deferred (see [`login_gate::LoginGate`]).
     pub login_gate: login_gate::LoginGate,
+    /// How many chunks the players get in a tick.
+    pub chunk_budget: ChunkBudget,
     pub advanced_config: AdvancedConfiguration,
     pub telemetry_config: TelemetryConfig,
 
@@ -316,6 +319,7 @@ impl Server {
 
         let server = Self {
             login_gate: login_gate::LoginGate::default(),
+            chunk_budget: ChunkBudget::default(),
             basic_config,
             advanced_config,
             telemetry_config,
